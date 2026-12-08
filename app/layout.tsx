@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next'
 import PwaRegister from '../src/components/PwaRegister'
+import { themeBootScript } from '../src/lib/themeBoot'
 import './globals.css'
 
 export const metadata: Metadata = {
@@ -27,8 +28,11 @@ export const metadata: Metadata = {
 }
 
 export const viewport: Viewport = {
-  themeColor: '#0f3d3e',
-  colorScheme: 'light',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#0f3d3e' },
+    { media: '(prefers-color-scheme: dark)', color: '#0b1617' },
+  ],
+  colorScheme: 'light dark',
   width: 'device-width',
   initialScale: 1,
   viewportFit: 'cover',
@@ -40,8 +44,9 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="pt-BR">
+    <html lang="pt-BR" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="" />
         <link

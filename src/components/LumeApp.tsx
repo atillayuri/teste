@@ -11,6 +11,7 @@ import {
   readSalaFromUrl,
 } from '../lib/clientRoom'
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
+import ThemeToggle from './ThemeToggle'
 
 type Mode = 'home' | 'host' | 'viewer'
 
@@ -398,8 +399,11 @@ export default function LumeApp() {
     <div className="app-shell">
       <header className="topbar">
         <BrandMark />
-        <div className="topbar-meta">
-          {mode === 'home' ? 'Compartilhamento autenticado' : 'Sessão ativa'}
+        <div className="topbar-actions">
+          <ThemeToggle />
+          <div className="topbar-meta">
+            {mode === 'home' ? 'Compartilhamento autenticado' : 'Sessão ativa'}
+          </div>
         </div>
       </header>
 

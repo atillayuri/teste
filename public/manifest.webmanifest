@@ -11,6 +11,7 @@
   "orientation": "any",
   "background_color": "#e8f0ef",
   "theme_color": "#0f3d3e",
+  "prefer_related_applications": false,
   "lang": "pt-BR",
   "icons": [
     {
