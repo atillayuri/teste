@@ -10,6 +10,7 @@ import {
   normalizeRoomCode,
   readSalaFromUrl,
 } from '../lib/clientRoom'
+import { displayCaptureSupportHint } from '../lib/displayCapture'
 
 type Mode = 'home' | 'host' | 'viewer'
 
@@ -163,6 +164,7 @@ function HostRoom({
   localStream,
   error,
   onShare,
+  onCamera,
   onStopShare,
   onEnd,
 }: {
@@ -172,11 +174,17 @@ function HostRoom({
   localStream: MediaStream | null
   error: string | null
   onShare: () => void
+  onCamera: () => void
   onStopShare: () => void
   onEnd: () => void
 }) {
   const [copied, setCopied] = useState(false)
+  const [supportHint, setSupportHint] = useState<string | null>(null)
   const sharing = status === 'sharing'
+
+  useEffect(() => {
+    setSupportHint(displayCaptureSupportHint())
+  }, [])
 
   const copyInvite = async () => {
     const link = inviteUrl(roomCode)
@@ -214,7 +222,7 @@ function HostRoom({
         stream={localStream}
         muted
         emptyTitle="Tela ainda não compartilhada"
-        emptyHint="Clique em “Iniciar compartilhamento” e escolha a janela ou o monitor."
+        emptyHint="No computador: inicie o compartilhamento e escolha a janela. No celular: use a câmera se a tela não estiver disponível."
       />
 
       <div className="stage-actions">
@@ -223,18 +231,26 @@ function HostRoom({
           {sharing ? 'Ao vivo' : 'Sala pronta'}
         </span>
         {!sharing ? (
-          <button className="btn btn-primary" type="button" onClick={onShare}>
-            Iniciar compartilhamento
-          </button>
+          <>
+            <button className="btn btn-primary" type="button" onClick={onShare}>
+              Iniciar compartilhamento
+            </button>
+            <button className="btn btn-secondary" type="button" onClick={onCamera}>
+              Usar câmera
+            </button>
+          </>
         ) : (
           <button className="btn btn-secondary" type="button" onClick={onStopShare}>
-            Parar tela
+            Parar transmissão
           </button>
         )}
         <button className="btn btn-danger" type="button" onClick={onEnd}>
           Encerrar sala
         </button>
       </div>
+      {supportHint && !sharing && !error && (
+        <div className="info-banner">{supportHint}</div>
+      )}
       {error && <div className="error-banner">{error}</div>}
     </section>
   )
@@ -382,6 +398,7 @@ export default function LumeApp() {
           localStream={host.localStream}
           error={host.error}
           onShare={() => void host.startSharing()}
+          onCamera={() => void host.startCamera()}
           onStopShare={host.stopSharing}
           onEnd={goHome}
         />

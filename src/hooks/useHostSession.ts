@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Peer, { type MediaConnection } from 'peerjs'
 import { apiJson } from '../lib/clientRoom'
+import {
+  captureDisplayStream,
+  DisplayCaptureError,
+} from '../lib/displayCapture'
 import { peerOptions } from '../lib/peerConfig'
 
 export type HostStatus =
@@ -18,6 +22,7 @@ type HostSession = {
   localStream: MediaStream | null
   start: () => Promise<void>
   startSharing: () => Promise<void>
+  startCamera: () => Promise<void>
   stopSharing: () => void
   endSession: () => void
 }
@@ -79,18 +84,8 @@ export function useHostSession(): HostSession {
     setStatus('ready')
   }, [cleanupStream])
 
-  const startSharing = useCallback(async () => {
-    setError(null)
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          frameRate: { ideal: 30 },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: true,
-      })
-
+  const publishStream = useCallback(
+    (stream: MediaStream) => {
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         cleanupStream()
         setStatus((prev) => (prev === 'idle' ? prev : 'ready'))
@@ -112,15 +107,52 @@ export function useHostSession(): HostSession {
             void sender.replaceTrack(audioTrack)
           }
         }
+        if (videoTrack && senders.every((s) => s.track?.kind !== 'video')) {
+          void call.peerConnection?.addTrack?.(videoTrack, stream)
+        }
       }
+    },
+    [cleanupStream],
+  )
+
+  const startSharing = useCallback(async () => {
+    setError(null)
+    try {
+      const stream = await captureDisplayStream()
+      publishStream(stream)
+    } catch (err) {
+      const message =
+        err instanceof DisplayCaptureError
+          ? err.message
+          : 'Não foi possível capturar a tela. Tente Chrome ou Edge no computador.'
+      setError(message)
+    }
+  }, [publishStream])
+
+  const startCamera = useCallback(async () => {
+    setError(null)
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setError('Este navegador não permite usar a câmera.')
+        return
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: true,
+      })
+      publishStream(stream)
     } catch (err) {
       const message =
         err instanceof DOMException && err.name === 'NotAllowedError'
-          ? 'Permissão de tela negada. Tente de novo e escolha a janela ou monitor.'
-          : 'Não foi possível capturar a tela neste navegador.'
+          ? 'Permissão de câmera negada. Permita o acesso e tente de novo.'
+          : 'Não foi possível abrir a câmera neste navegador.'
       setError(message)
     }
-  }, [cleanupStream])
+  }, [publishStream])
 
   const start = useCallback(async () => {
     disposedRef.current = false
@@ -239,6 +271,7 @@ export function useHostSession(): HostSession {
     localStream,
     start,
     startSharing,
+    startCamera,
     stopSharing,
     endSession,
   }
