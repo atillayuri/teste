@@ -74,7 +74,13 @@ function VideoSurface({
 
   const hasLiveVideo =
     !!stream &&
-    stream.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted)
+    stream.getVideoTracks().some((track) => {
+      if (track.readyState !== 'live' || track.muted) return false
+      const settings = track.getSettings?.() ?? {}
+      // Ignore PeerJS placeholder canvas (16×16).
+      if ((settings.width ?? 0) <= 32 && (settings.height ?? 0) <= 32) return false
+      return true
+    })
 
   return (
     <div className="video-frame">

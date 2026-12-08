@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import Peer, { type MediaConnection } from 'peerjs'
+import Peer, { type DataConnection, type MediaConnection } from 'peerjs'
 import { apiJson } from '../lib/clientRoom'
 import {
   captureDisplayStream,
@@ -7,6 +7,7 @@ import {
   preferNativeVideoTrack,
   unlockSenderNativeResolution,
 } from '../lib/displayCapture'
+import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
 export type HostStatus =
@@ -29,7 +30,7 @@ type HostSession = {
   endSession: () => void
 }
 
-type CallMeta = { callToken?: string }
+type JoinPayload = { type: 'join'; callToken?: string }
 
 export function useHostSession(): HostSession {
   const [status, setStatus] = useState<HostStatus>('idle')
@@ -40,14 +41,63 @@ export function useHostSession(): HostSession {
 
   const peerRef = useRef<Peer | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const placeholderRef = useRef<MediaStream | null>(null)
   const callsRef = useRef<Map<string, MediaConnection>>(new Map())
+  const viewersRef = useRef<Map<string, DataConnection>>(new Map())
   const roomCodeRef = useRef<string | null>(null)
   const hostTokenRef = useRef<string | null>(null)
   const disposedRef = useRef(false)
 
   const syncViewerCount = useCallback(() => {
-    setViewerCount(callsRef.current.size)
+    setViewerCount(viewersRef.current.size)
   }, [])
+
+  const ensurePlaceholder = useCallback(() => {
+    if (!placeholderRef.current) {
+      placeholderRef.current = createPlaceholderStream()
+    }
+    return placeholderRef.current
+  }, [])
+
+  const outboundStream = useCallback(() => {
+    return streamRef.current ?? ensurePlaceholder()
+  }, [ensurePlaceholder])
+
+  const attachCallHandlers = useCallback(
+    (call: MediaConnection) => {
+      call.on('close', () => {
+        callsRef.current.delete(call.peer)
+      })
+      call.on('error', () => {
+        callsRef.current.delete(call.peer)
+      })
+
+      const unlock = () => {
+        const senders = call.peerConnection?.getSenders?.() ?? []
+        for (const sender of senders) {
+          void unlockSenderNativeResolution(sender)
+        }
+      }
+      unlock()
+      call.peerConnection?.addEventListener?.('connectionstatechange', unlock)
+    },
+    [],
+  )
+
+  const pushMediaToViewer = useCallback(
+    (viewerPeerId: string) => {
+      const peer = peerRef.current
+      if (!peer || peer.destroyed) return
+
+      const existing = callsRef.current.get(viewerPeerId)
+      existing?.close()
+
+      const call = peer.call(viewerPeerId, outboundStream())
+      callsRef.current.set(viewerPeerId, call)
+      attachCallHandlers(call)
+    },
+    [attachCallHandlers, outboundStream],
+  )
 
   const cleanupStream = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -56,11 +106,13 @@ export function useHostSession(): HostSession {
   }, [])
 
   const cleanupPeer = useCallback(() => {
-    for (const call of callsRef.current.values()) {
-      call.close()
-    }
+    for (const call of callsRef.current.values()) call.close()
     callsRef.current.clear()
+    for (const conn of viewersRef.current.values()) conn.close()
+    viewersRef.current.clear()
     syncViewerCount()
+    placeholderRef.current?.getTracks().forEach((track) => track.stop())
+    placeholderRef.current = null
     peerRef.current?.destroy()
     peerRef.current = null
   }, [syncViewerCount])
@@ -87,7 +139,11 @@ export function useHostSession(): HostSession {
   const stopSharing = useCallback(() => {
     cleanupStream()
     setStatus('ready')
-  }, [cleanupStream])
+    // Keep viewers connected with placeholder until host shares again.
+    for (const viewerId of viewersRef.current.keys()) {
+      pushMediaToViewer(viewerId)
+    }
+  }, [cleanupStream, pushMediaToViewer])
 
   const publishStream = useCallback(
     (stream: MediaStream) => {
@@ -95,35 +151,25 @@ export function useHostSession(): HostSession {
       videoTrack?.addEventListener('ended', () => {
         cleanupStream()
         setStatus((prev) => (prev === 'idle' ? prev : 'ready'))
+        for (const viewerId of viewersRef.current.keys()) {
+          pushMediaToViewer(viewerId)
+        }
       })
-      if (videoTrack) {
-        void preferNativeVideoTrack(videoTrack)
-      }
+      if (videoTrack) void preferNativeVideoTrack(videoTrack)
 
       streamRef.current = stream
       setLocalStream(stream)
       setStatus('sharing')
 
-      for (const call of callsRef.current.values()) {
-        const senders = call.peerConnection?.getSenders?.() ?? []
-        const audioTrack = stream.getAudioTracks()[0]
-        for (const sender of senders) {
-          if (sender.track?.kind === 'video' && videoTrack) {
-            void sender.replaceTrack(videoTrack).then(() =>
-              unlockSenderNativeResolution(sender),
-            )
-          }
-          if (sender.track?.kind === 'audio' && audioTrack) {
-            void sender.replaceTrack(audioTrack)
-          }
-        }
-        if (videoTrack && senders.every((s) => s.track?.kind !== 'video')) {
-          const sender = call.peerConnection?.addTrack?.(videoTrack, stream)
-          if (sender) void unlockSenderNativeResolution(sender)
-        }
+      // Re-call every viewer with the real screen/camera stream.
+      for (const viewerId of viewersRef.current.keys()) {
+        pushMediaToViewer(viewerId)
+      }
+      for (const conn of viewersRef.current.values()) {
+        if (conn.open) conn.send({ type: 'share-started' })
       }
     },
-    [cleanupStream],
+    [cleanupStream, pushMediaToViewer],
   )
 
   const startSharing = useCallback(async () => {
@@ -150,9 +196,9 @@ export function useHostSession(): HostSession {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 3840 },
-          height: { ideal: 2160 },
-          frameRate: { ideal: 60 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
         },
         audio: true,
       })
@@ -166,10 +212,39 @@ export function useHostSession(): HostSession {
     }
   }, [publishStream])
 
+  const acceptViewer = useCallback(
+    async (conn: DataConnection, callToken: string) => {
+      const room = roomCodeRef.current
+      const hostToken = hostTokenRef.current
+      if (!room || !hostToken || !callToken) {
+        conn.close()
+        return
+      }
+
+      const verified = await apiJson('/api/rooms/verify-call', {
+        method: 'POST',
+        body: JSON.stringify({ code: room, callToken, hostToken }),
+      })
+
+      if (!verified.ok) {
+        conn.send({ type: 'join-rejected' })
+        conn.close()
+        return
+      }
+
+      viewersRef.current.set(conn.peer, conn)
+      syncViewerCount()
+      conn.send({ type: 'join-accepted' })
+      pushMediaToViewer(conn.peer)
+    },
+    [pushMediaToViewer, syncViewerCount],
+  )
+
   const start = useCallback(async () => {
     disposedRef.current = false
     setError(null)
     setStatus('connecting')
+    ensurePlaceholder()
 
     const created = await apiJson<{
       code: string
@@ -205,6 +280,33 @@ export function useHostSession(): HostSession {
         resolve()
       })
 
+      peer.on('connection', (conn) => {
+        conn.on('open', () => {
+          // Wait for join payload from viewer.
+        })
+
+        conn.on('data', (raw) => {
+          const data = raw as JoinPayload
+          if (data?.type === 'join' && typeof data.callToken === 'string') {
+            void acceptViewer(conn, data.callToken)
+          }
+        })
+
+        conn.on('close', () => {
+          viewersRef.current.delete(conn.peer)
+          const call = callsRef.current.get(conn.peer)
+          call?.close()
+          callsRef.current.delete(conn.peer)
+          syncViewerCount()
+        })
+
+        conn.on('error', () => {
+          viewersRef.current.delete(conn.peer)
+          syncViewerCount()
+        })
+      })
+
+      // Fallback if a viewer dials media before/without data-channel join.
       peer.on('call', (call) => {
         void (async () => {
           if (disposedRef.current) {
@@ -212,58 +314,51 @@ export function useHostSession(): HostSession {
             return
           }
 
-          const meta = (call.metadata ?? {}) as CallMeta
-          const callToken = typeof meta.callToken === 'string' ? meta.callToken : ''
-          const room = roomCodeRef.current
-          const hostToken = hostTokenRef.current
-
-          if (!room || !callToken || !hostToken) {
-            call.close()
-            return
-          }
-
-          const verified = await apiJson('/api/rooms/verify-call', {
-            method: 'POST',
-            body: JSON.stringify({ code: room, callToken, hostToken }),
-          })
-
-          if (!verified.ok) {
-            call.close()
-            return
-          }
-
-          const existing = callsRef.current.get(call.peer)
-          existing?.close()
-          callsRef.current.set(call.peer, call)
-          syncViewerCount()
-
-          const stream = streamRef.current ?? new MediaStream()
-          call.answer(stream)
-
-          const unlock = () => {
-            const senders = call.peerConnection?.getSenders?.() ?? []
-            for (const sender of senders) {
-              void unlockSenderNativeResolution(sender)
+          if (!viewersRef.current.has(call.peer)) {
+            const token =
+              typeof (call.metadata as { callToken?: string } | undefined)?.callToken ===
+              'string'
+                ? (call.metadata as { callToken: string }).callToken
+                : ''
+            if (!token || !roomCodeRef.current || !hostTokenRef.current) {
+              call.close()
+              return
             }
+            const verified = await apiJson('/api/rooms/verify-call', {
+              method: 'POST',
+              body: JSON.stringify({
+                code: roomCodeRef.current,
+                callToken: token,
+                hostToken: hostTokenRef.current,
+              }),
+            })
+            if (!verified.ok) {
+              call.close()
+              return
+            }
+            // Mark as known viewer without a data connection.
+            viewersRef.current.set(call.peer, {
+              peer: call.peer,
+              open: true,
+              close: () => undefined,
+              send: () => undefined,
+            } as unknown as DataConnection)
+            syncViewerCount()
           }
-          unlock()
-          call.peerConnection?.addEventListener?.('connectionstatechange', unlock)
 
-          call.on('close', () => {
-            callsRef.current.delete(call.peer)
-            syncViewerCount()
-          })
-
-          call.on('error', () => {
-            callsRef.current.delete(call.peer)
-            syncViewerCount()
-          })
+          call.answer(outboundStream())
+          callsRef.current.set(call.peer, call)
+          attachCallHandlers(call)
         })()
       })
 
-      peer.on('error', () => {
+      peer.on('error', (err) => {
         if (disposedRef.current) return
-        setError('Falha ao abrir a sala. Verifique a conexão e tente novamente.')
+        setError(
+          err.type === 'peer-unavailable'
+            ? 'Falha ao abrir a sala. Tente novamente.'
+            : 'Falha ao abrir a sala. Verifique a conexão e tente novamente.',
+        )
         setStatus('error')
         cleanupPeer()
         reject(new Error('peer_error'))
@@ -275,7 +370,14 @@ export function useHostSession(): HostSession {
         }
       })
     })
-  }, [cleanupPeer, syncViewerCount])
+  }, [
+    acceptViewer,
+    attachCallHandlers,
+    cleanupPeer,
+    ensurePlaceholder,
+    outboundStream,
+    syncViewerCount,
+  ])
 
   useEffect(() => {
     return () => {
