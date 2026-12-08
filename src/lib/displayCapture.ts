@@ -202,17 +202,25 @@ export async function captureDisplayStream(): Promise<MediaStream> {
 
   const { width, height } = nativeDisplaySize()
 
+  // Prefer audio first so the live includes system/tab sound when the browser allows it.
   const attempts: DisplayMediaStreamOptions[] = [
     {
       video: {
         width: { ideal: width },
         height: { ideal: height },
-        frameRate: { ideal: 60, max: 60 },
+        frameRate: { ideal: 30, max: 60 },
       },
-      audio: false,
-      // @ts-expect-error preferCurrentTab is Chromium-only
-      preferCurrentTab: false,
-    },
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+      // Chromium extras (ignored by browsers that don't support them).
+      ...({
+        systemAudio: 'include',
+        preferCurrentTab: false,
+      } as object),
+    } as DisplayMediaStreamOptions,
     {
       video: {
         width: { ideal: width },
@@ -221,8 +229,15 @@ export async function captureDisplayStream(): Promise<MediaStream> {
       },
       audio: true,
     },
-    { video: true, audio: false },
     { video: true, audio: true },
+    {
+      video: {
+        width: { ideal: width },
+        height: { ideal: height },
+      },
+      audio: false,
+    },
+    { video: true, audio: false },
   ]
 
   let lastError: unknown
@@ -234,6 +249,15 @@ export async function captureDisplayStream(): Promise<MediaStream> {
       if (videoTrack) {
         await preferNativeVideoTrack(videoTrack)
       }
+      const audioTrack = stream.getAudioTracks()[0]
+      if (audioTrack) {
+        try {
+          audioTrack.contentHint = 'music'
+        } catch {
+          // optional
+        }
+      }
+      // Return on first successful picker result (do not prompt again).
       return stream
     } catch (err) {
       lastError = err

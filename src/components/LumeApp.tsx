@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useTransition } from 'react'
-import type { FormEvent } from 'react'
+import type { FormEvent, RefObject } from 'react'
 import { useHostSession } from '../hooks/useHostSession'
 import { useViewerSession } from '../hooks/useViewerSession'
 import {
@@ -47,30 +47,38 @@ function VideoSurface({
   volume = 1,
   emptyTitle,
   emptyHint,
+  videoRef,
 }: {
   stream: MediaStream | null
   muted?: boolean
   volume?: number
   emptyTitle: string
   emptyHint: string
+  videoRef?: RefObject<HTMLVideoElement | null>
 }) {
-  const videoRef = useRef<HTMLVideoElement>(null)
+  const localRef = useRef<HTMLVideoElement>(null)
+  const ref = videoRef ?? localRef
 
   useEffect(() => {
-    const el = videoRef.current
+    const el = ref.current
     if (!el) return
     el.srcObject = stream
+    el.volume = Math.min(1, Math.max(0, volume))
+    el.muted = muted === true || volume === 0
     if (stream) {
       void el.play().catch(() => undefined)
     }
-  }, [stream])
+  }, [stream, ref])
 
   useEffect(() => {
-    const el = videoRef.current
+    const el = ref.current
     if (!el) return
     el.volume = Math.min(1, Math.max(0, volume))
     el.muted = muted === true || volume === 0
-  }, [muted, volume])
+    if (!(muted === true || volume === 0)) {
+      void el.play().catch(() => undefined)
+    }
+  }, [muted, volume, ref])
 
   const hasLiveVideo =
     !!stream &&
@@ -84,7 +92,7 @@ function VideoSurface({
 
   return (
     <div className="video-frame">
-      <video ref={videoRef} autoPlay playsInline muted={muted === true || volume === 0} />
+      <video ref={ref} autoPlay playsInline muted={muted === true || volume === 0} />
       {!hasLiveVideo && (
         <div className="video-empty">
           <strong>{emptyTitle}</strong>
@@ -99,21 +107,23 @@ function AudioControls({
   volume,
   muted,
   disabled,
+  hasRemoteAudio,
   onVolumeChange,
   onToggleMute,
 }: {
   volume: number
   muted: boolean
   disabled?: boolean
+  hasRemoteAudio?: boolean
   onVolumeChange: (value: number) => void
   onToggleMute: () => void
 }) {
   const silent = muted || volume === 0
 
   return (
-    <div className="audio-controls" aria-label="Áudio da transmissão">
+    <div className="audio-bar" aria-label="Áudio da transmissão">
       <button
-        className="btn btn-secondary audio-mute-btn"
+        className={`btn ${silent ? 'btn-primary' : 'btn-secondary'} audio-mute-btn`}
         type="button"
         onClick={onToggleMute}
         disabled={disabled}
@@ -134,7 +144,13 @@ function AudioControls({
           onChange={(event) => onVolumeChange(Number(event.target.value) / 100)}
           aria-label="Ajustar volume da transmissão"
         />
+        <strong>{silent ? 0 : Math.round(volume * 100)}%</strong>
       </label>
+      {hasRemoteAudio === false && (
+        <span className="audio-hint">
+          Sem áudio nesta live (o anfitrião precisa marcar “Compartilhar áudio” no Chrome).
+        </span>
+      )}
     </div>
   )
 }
@@ -259,7 +275,7 @@ function HostRoom({
 
   const emptyHint = support.preferCamera
     ? 'Neste iPhone, toque em Usar câmera para transmitir agora. A tela do sistema só funciona no Safari.'
-    : 'No computador: inicie o compartilhamento e escolha a janela. No celular: use a câmera se a tela não estiver disponível.'
+    : 'No computador: inicie o compartilhamento, escolha a janela/tela e marque “Compartilhar áudio” no Chrome se quiser som.'
 
   return (
     <section className="stage">
@@ -330,6 +346,12 @@ function HostRoom({
       {support.tip && !sharing && !error && (
         <div className="info-banner">{support.tip}</div>
       )}
+      {!support.preferCamera && support.canShareScreen && !sharing && !error && (
+        <div className="info-banner">
+          Para o som da live chegar nos espectadores, no Chrome marque a opção
+          “Compartilhar áudio do sistema/aba” na janela de permissão.
+        </div>
+      )}
       {error && <div className="error-banner">{error}</div>}
     </section>
   )
@@ -349,15 +371,22 @@ function ViewerRoom({
   onLeave: () => void
 }) {
   const watching = status === 'watching'
+  const videoRef = useRef<HTMLVideoElement>(null)
+  // Start muted so autoplay works; user enables sound with a click.
   const [volume, setVolume] = useState(1)
-  const [muted, setMuted] = useState(false)
+  const [muted, setMuted] = useState(true)
   const lastVolume = useRef(1)
+
+  const hasRemoteAudio =
+    !!remoteStream &&
+    remoteStream.getAudioTracks().some((track) => track.readyState === 'live')
 
   const onVolumeChange = (value: number) => {
     setVolume(value)
     if (value > 0) {
       lastVolume.current = value
       setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
     } else {
       setMuted(true)
     }
@@ -368,6 +397,7 @@ function ViewerRoom({
       const restored = lastVolume.current > 0 ? lastVolume.current : 1
       setVolume(restored)
       setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
     } else {
       lastVolume.current = volume
       setMuted(true)
@@ -390,8 +420,18 @@ function ViewerRoom({
         stream={remoteStream}
         volume={volume}
         muted={muted}
+        videoRef={videoRef}
         emptyTitle="Aguardando a tela"
         emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
+      />
+
+      <AudioControls
+        volume={volume}
+        muted={muted}
+        disabled={!watching && !remoteStream}
+        hasRemoteAudio={watching ? hasRemoteAudio : undefined}
+        onVolumeChange={onVolumeChange}
+        onToggleMute={onToggleMute}
       />
 
       <div className="stage-actions">
@@ -399,13 +439,6 @@ function ViewerRoom({
           <span className={`status-dot ${watching ? 'live' : ''}`} />
           {watching ? 'Conectado' : 'Na sala'}
         </span>
-        <AudioControls
-          volume={volume}
-          muted={muted}
-          disabled={!remoteStream}
-          onVolumeChange={onVolumeChange}
-          onToggleMute={onToggleMute}
-        />
       </div>
       {error && <div className="error-banner">{error}</div>}
     </section>
