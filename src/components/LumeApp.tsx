@@ -18,8 +18,9 @@ type Mode = 'home' | 'host' | 'viewer'
 type Me = {
   name: string
   email: string
-  simulated: boolean
+  simulated?: boolean
   visibility: string
+  anonymous?: boolean
 }
 
 function BrandMark() {
@@ -105,30 +106,25 @@ function Home({
     <section className="hero">
       <div className="hero-copy">
         <p className="brand-hero">Lume</p>
-        <h2>Sua tela, ao vivo — só para quem tem acesso.</h2>
+        <h2>Sua tela, ao vivo — só com o link.</h2>
         <p>
-          Crie uma sala autenticada, compartilhe o código com o time e transmita a
-          tela. Sem instalação.
+          Crie uma sala, copie o link ou o código e envie para quem for assistir.
+          Sem login e sem instalação.
         </p>
         <div className="cta-row">
           <button className="btn btn-primary" type="button" onClick={onHost} disabled={busy}>
             {busy ? 'Abrindo sala…' : 'Compartilhar minha tela'}
           </button>
         </div>
-        {me && (
-          <p className="viewer-chip">
-            {me.simulated
-              ? `Pré-visualização local (identidade simulada: ${me.name})`
-              : `Conectado como ${me.name}`}
-          </p>
+        {me && !me.anonymous && (
+          <p className="viewer-chip">Conectado como {me.name}</p>
         )}
       </div>
 
       <aside className="hero-panel" aria-label="Entrar em uma sala">
         <h3>Entrar com código</h3>
         <p className="hint">
-          Exige login no Cursor. Só quem pode abrir este app recebe o endereço da
-          transmissão.
+          Cole o código de 6 caracteres que você recebeu e assista a transmissão.
         </p>
         <form className="join-form" onSubmit={submit}>
           <label>
@@ -402,7 +398,7 @@ export default function LumeApp() {
         <div className="topbar-actions">
           <ThemeToggle />
           <div className="topbar-meta">
-            {mode === 'home' ? 'Compartilhamento autenticado' : 'Sessão ativa'}
+            {mode === 'home' ? 'Compartilhamento por link' : 'Sessão ativa'}
           </div>
         </div>
       </header>
@@ -443,11 +439,10 @@ export default function LumeApp() {
 
       {mode === 'home' && (
         <p className="footer-note">
-          App instalável (PWA): no celular, use “Adicionar à tela inicial”.
-          Publique como <strong>privado</strong> ou <strong>equipe</strong>. A
-          sinalização usa o PeerServer público do PeerJS; o áudio/vídeo vai
-          peer-to-peer com servidores STUN do Google. Só quem está autenticado no
-          app recebe o identificador da sala e um token de chamada.
+          Qualquer pessoa com o link ou código entra na live. App instalável
+          (PWA): no celular, use “Adicionar à tela inicial”. A sinalização usa o
+          PeerServer público do PeerJS; o áudio/vídeo vai peer-to-peer com STUN
+          do Google.
         </p>
       )}
     </div>

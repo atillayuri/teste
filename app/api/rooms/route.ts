@@ -1,35 +1,35 @@
-import { json, requirePerson } from '../../../src/lib/auth'
+import { json } from '../../../src/lib/auth'
 import { createRoom, endRoom } from '../../../src/lib/rooms'
+import { resolveStage } from '../../../src/lib/stage'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
-  const identity = await requirePerson(request)
-  if (identity instanceof Response) return identity
-
   try {
-    const room = await createRoom(identity.sub, identity.stage)
-    return json({ code: room.code, peerId: room.peerId, stage: identity.stage })
+    const room = await createRoom(resolveStage(request))
+    return json({
+      code: room.code,
+      peerId: room.peerId,
+      hostToken: room.hostToken,
+    })
   } catch {
     return json({ error: 'room_create_failed' }, 500)
   }
 }
 
 export async function DELETE(request: Request) {
-  const identity = await requirePerson(request)
-  if (identity instanceof Response) return identity
-
-  let body: { code?: string }
+  let body: { code?: string; hostToken?: string }
   try {
-    body = (await request.json()) as { code?: string }
+    body = (await request.json()) as { code?: string; hostToken?: string }
   } catch {
     return json({ error: 'invalid_body' }, 400)
   }
 
   const code = (body.code ?? '').trim().toUpperCase()
-  if (!code) return json({ error: 'code_required' }, 400)
+  const hostToken = (body.hostToken ?? '').trim()
+  if (!code || !hostToken) return json({ error: 'missing_fields' }, 400)
 
-  const ended = await endRoom(code, identity.sub, identity.stage)
+  const ended = await endRoom(code, hostToken, resolveStage(request))
   if (!ended) return json({ error: 'not_found' }, 404)
   return json({ ok: true })
 }

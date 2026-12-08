@@ -19,9 +19,7 @@ type ViewerSession = {
   leave: () => void
 }
 
-function joinErrorMessage(status: number, error: string): string {
-  if (status === 401) return 'Faça login no Cursor para entrar na sala.'
-  if (status === 403) return 'Somente pessoas com acesso ao app podem assistir.'
+function joinErrorMessage(_status: number, error: string): string {
   if (error === 'room_not_found') return 'Sala não encontrada. Confira o código.'
   return 'Não foi possível entrar na sala.'
 }

@@ -6,7 +6,7 @@ import './globals.css'
 export const metadata: Metadata = {
   title: 'Lume — tela ao vivo',
   description:
-    'Compartilhe sua tela ao vivo com quem tem acesso ao app. Salas autenticadas, estilo Meet.',
+    'Compartilhe sua tela ao vivo só com o link. Sem login — estilo Meet.',
   applicationName: 'Lume',
   manifest: '/manifest.webmanifest',
   appleWebApp: {

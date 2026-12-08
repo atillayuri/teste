@@ -1,15 +1,14 @@
-import { json, requirePerson } from '../../../src/lib/auth'
+import { json } from '../../../src/lib/auth'
 
 export const dynamic = 'force-dynamic'
 
-export async function GET(request: Request) {
-  const identity = await requirePerson(request)
-  if (identity instanceof Response) return identity
-
+/** Open app — no Cursor login required. */
+export async function GET() {
   return json({
-    name: identity.name || 'Participante',
-    email: identity.email,
-    simulated: identity.simulated === true,
-    visibility: identity.appVisibility,
+    name: 'Convidado',
+    email: '',
+    simulated: false,
+    visibility: 'public',
+    anonymous: true,
   })
 }

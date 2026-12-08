@@ -20,6 +20,15 @@ export function createCallToken(): string {
   return randomBytes(24).toString('base64url')
 }
 
+/** Secret proving the caller created the room (no login). */
+export function createHostToken(): string {
+  return randomBytes(32).toString('base64url')
+}
+
+export function createViewerId(): string {
+  return `v${randomBytes(16).toString('hex')}`
+}
+
 export function normalizeRoomCode(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)
 }

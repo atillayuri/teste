@@ -1,20 +1,25 @@
 # Lume
 
-Compartilhamento de tela autenticado no navegador — crie uma sala, envie o código e transmita como numa chamada.
+Compartilhamento de tela no navegador — crie uma sala, envie o link/código e transmita. **Sem login.**
 
-## Acesso
+## Como usar
 
-Publique o app como **privado** ou **equipe**. Criar ou entrar em salas exige login do Cursor. O código curto sozinho não basta: o servidor só entrega o identificador WebRTC e um token de chamada a quem está autenticado.
+1. Abra o app e clique em **Compartilhar minha tela**.
+2. Copie o código ou o link (`?sala=CODIGO`) e envie.
+3. Inicie o compartilhamento (ou use a câmera no celular).
+4. Quem abrir o link assiste ao vivo.
 
-## Terceiros
-
-- **PeerJS PeerServer (público):** sinalização WebRTC (troca de oferta/resposta).
-- **STUN do Google:** ajuda os navegadores a atravessar NAT.
-- O áudio/vídeo da tela trafega peer-to-peer entre os participantes.
+Quem cria a sala recebe um `hostToken` secreto (só no navegador do anfitrião) para encerrar a sala e aceitar conexões. O código público não basta para se passar pelo anfitrião.
 
 ## PWA
 
-O app inclui `manifest.webmanifest` e service worker (`/sw.js`) para instalação na tela inicial. APIs de sala não são cacheadas.
+Inclui `manifest.webmanifest` e service worker (`/sw.js`). APIs de sala não são cacheadas.
+
+## Terceiros
+
+- **PeerJS PeerServer (público):** sinalização WebRTC.
+- **STUN do Google:** ajuda a atravessar NAT.
+- Áudio/vídeo trafegam peer-to-peer.
 
 ## Desenvolvimento
 
@@ -22,8 +27,6 @@ O app inclui `manifest.webmanifest` e service worker (`/sw.js`) para instalaçã
 npm install
 npm run dev
 ```
-
-No ambiente local a identidade é **simulada** (`cursor/identity.dev.ts`).
 
 ```bash
 npm run build

@@ -42,6 +42,7 @@ export function useHostSession(): HostSession {
   const streamRef = useRef<MediaStream | null>(null)
   const callsRef = useRef<Map<string, MediaConnection>>(new Map())
   const roomCodeRef = useRef<string | null>(null)
+  const hostTokenRef = useRef<string | null>(null)
   const disposedRef = useRef(false)
 
   const syncViewerCount = useCallback(() => {
@@ -67,15 +68,17 @@ export function useHostSession(): HostSession {
   const endSession = useCallback(() => {
     disposedRef.current = true
     const code = roomCodeRef.current
-    if (code) {
+    const hostToken = hostTokenRef.current
+    if (code && hostToken) {
       void apiJson('/api/rooms', {
         method: 'DELETE',
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code, hostToken }),
       })
     }
     cleanupStream()
     cleanupPeer()
     roomCodeRef.current = null
+    hostTokenRef.current = null
     setRoomCode(null)
     setError(null)
     setStatus('idle')
@@ -168,25 +171,25 @@ export function useHostSession(): HostSession {
     setError(null)
     setStatus('connecting')
 
-    const created = await apiJson<{ code: string; peerId: string }>('/api/rooms', {
+    const created = await apiJson<{
+      code: string
+      peerId: string
+      hostToken: string
+    }>('/api/rooms', {
       method: 'POST',
       body: '{}',
     })
 
     if (!created.ok) {
-      const message =
-        created.status === 401
-          ? 'Faça login no Cursor para criar uma sala.'
-          : created.status === 403
-            ? 'Este app precisa ser publicado como privado ou equipe.'
-            : 'Não foi possível criar a sala.'
+      const message = 'Não foi possível criar a sala. Tente de novo.'
       setError(message)
       setStatus('error')
       throw new Error(message)
     }
 
-    const { code, peerId } = created.data
+    const { code, peerId, hostToken } = created.data
     roomCodeRef.current = code
+    hostTokenRef.current = hostToken
     setRoomCode(code)
 
     await new Promise<void>((resolve, reject) => {
@@ -212,15 +215,16 @@ export function useHostSession(): HostSession {
           const meta = (call.metadata ?? {}) as CallMeta
           const callToken = typeof meta.callToken === 'string' ? meta.callToken : ''
           const room = roomCodeRef.current
+          const hostToken = hostTokenRef.current
 
-          if (!room || !callToken) {
+          if (!room || !callToken || !hostToken) {
             call.close()
             return
           }
 
           const verified = await apiJson('/api/rooms/verify-call', {
             method: 'POST',
-            body: JSON.stringify({ code: room, callToken }),
+            body: JSON.stringify({ code: room, callToken, hostToken }),
           })
 
           if (!verified.ok) {

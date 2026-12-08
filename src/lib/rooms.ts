@@ -2,8 +2,10 @@ import type { IdentityStage } from '../../cursor/identity'
 import { sql } from './db'
 import {
   createCallToken,
+  createHostToken,
   createPeerId,
   createRoomCode,
+  createViewerId,
   ROOM_TTL_MS,
   TOKEN_TTL_MS,
 } from './roomCodes'
@@ -21,12 +23,12 @@ export async function purgeExpired(stage: IdentityStage): Promise<void> {
 }
 
 export async function createRoom(
-  hostSub: string,
   stage: IdentityStage,
-): Promise<{ code: string; peerId: string }> {
+): Promise<{ code: string; peerId: string; hostToken: string }> {
   await purgeExpired(stage)
 
   const expiresAt = new Date(Date.now() + ROOM_TTL_MS).toISOString()
+  const hostToken = createHostToken()
 
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const code = createRoomCode()
@@ -35,9 +37,9 @@ export async function createRoom(
       await sql(
         `insert into rooms (code, host_sub, peer_id, expires_at, stage)
          values ($1, $2, $3, $4, $5)`,
-        [code, hostSub, peerId, expiresAt, stage],
+        [code, hostToken, peerId, expiresAt, stage],
       )
-      return { code, peerId }
+      return { code, peerId, hostToken }
     } catch {
       // Retry on rare primary-key collisions.
     }
@@ -61,17 +63,17 @@ export async function getActiveRoom(
 
 export async function issueCallToken(
   roomCode: string,
-  viewerSub: string,
   stage: IdentityStage,
 ): Promise<string> {
   await purgeExpired(stage)
 
   const token = createCallToken()
+  const viewerId = createViewerId()
   const expiresAt = new Date(Date.now() + TOKEN_TTL_MS).toISOString()
   await sql(
     `insert into call_tokens (token, room_code, viewer_sub, expires_at, stage)
      values ($1, $2, $3, $4, $5)`,
-    [token, roomCode, viewerSub, expiresAt, stage],
+    [token, roomCode, viewerId, expiresAt, stage],
   )
   return token
 }
@@ -79,7 +81,7 @@ export async function issueCallToken(
 export async function verifyCallToken(input: {
   roomCode: string
   callToken: string
-  hostSub: string
+  hostToken: string
   stage: IdentityStage
 }): Promise<{ viewerSub: string } | null> {
   const rooms = await sql<RoomRow>(
@@ -89,12 +91,11 @@ export async function verifyCallToken(input: {
        and host_sub = $2
        and stage = $3
        and expires_at > now()`,
-    [input.roomCode, input.hostSub, input.stage],
+    [input.roomCode, input.hostToken, input.stage],
   )
   const room = rooms[0]
   if (!room) return null
 
-  // One-time use: only the first successful verify consumes the token.
   const tokens = await sql<{ viewer_sub: string }>(
     `update call_tokens
      set consumed_at = now()
@@ -114,14 +115,14 @@ export async function verifyCallToken(input: {
 
 export async function endRoom(
   code: string,
-  hostSub: string,
+  hostToken: string,
   stage: IdentityStage,
 ): Promise<boolean> {
   const rows = await sql<{ code: string }>(
     `delete from rooms
      where code = $1 and host_sub = $2 and stage = $3
      returning code`,
-    [code, hostSub, stage],
+    [code, hostToken, stage],
   )
   return rows.length > 0
 }
