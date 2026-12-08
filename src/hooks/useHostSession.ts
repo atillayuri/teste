@@ -170,7 +170,9 @@ export function useHostSession(): HostSession {
           ? 'Faça login no Cursor para criar uma sala.'
           : created.status === 403
             ? 'Este app precisa ser publicado como privado ou equipe.'
-            : 'Não foi possível criar a sala.'
+            : created.status === 429
+              ? 'Limite de salas atingido. Encerre uma sala ou aguarde e tente de novo.'
+              : 'Não foi possível criar a sala.'
       setError(message)
       setStatus('error')
       throw new Error(message)

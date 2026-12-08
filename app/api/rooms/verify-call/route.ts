@@ -23,6 +23,7 @@ export async function POST(request: Request) {
     roomCode: code,
     callToken,
     hostSub: identity.sub,
+    stage: identity.stage,
   })
 
   if (!verified) return json({ error: 'invalid_token' }, 403)

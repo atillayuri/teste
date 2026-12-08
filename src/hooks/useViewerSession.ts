@@ -19,6 +19,14 @@ type ViewerSession = {
   leave: () => void
 }
 
+function joinErrorMessage(status: number, error: string): string {
+  if (status === 401) return 'Faça login no Cursor para entrar na sala.'
+  if (status === 403) return 'Somente pessoas com acesso ao app podem assistir.'
+  if (status === 429) return 'Muitas tentativas de entrada. Aguarde um minuto e tente de novo.'
+  if (error === 'room_not_found') return 'Sala não encontrada. Confira o código.'
+  return 'Não foi possível entrar na sala.'
+}
+
 export function useViewerSession(): ViewerSession {
   const [status, setStatus] = useState<ViewerStatus>('idle')
   const [roomCode, setRoomCode] = useState<string | null>(null)
@@ -29,6 +37,7 @@ export function useViewerSession(): ViewerSession {
   const callRef = useRef<MediaConnection | null>(null)
   const disposedRef = useRef(false)
   const retryTimerRef = useRef<number | null>(null)
+  const roomCodeRef = useRef<string | null>(null)
   const sessionRef = useRef<{ peerId: string; callToken: string } | null>(null)
 
   const clearRetry = useCallback(() => {
@@ -51,10 +60,28 @@ export function useViewerSession(): ViewerSession {
   const leave = useCallback(() => {
     disposedRef.current = true
     cleanup()
+    roomCodeRef.current = null
     setRoomCode(null)
     setError(null)
     setStatus('idle')
   }, [cleanup])
+
+  const refreshCallToken = useCallback(async (code: string) => {
+    const joined = await apiJson<{
+      code: string
+      peerId: string
+      callToken: string
+    }>('/api/rooms/join', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    })
+    if (!joined.ok) return null
+    sessionRef.current = {
+      peerId: joined.data.peerId,
+      callToken: joined.data.callToken,
+    }
+    return joined.data
+  }, [])
 
   const placeCall = useCallback(
     (peer: Peer, hostPeerId: string, callToken: string) => {
@@ -91,14 +118,14 @@ export function useViewerSession(): ViewerSession {
         setRemoteStream(null)
         setStatus('waiting')
         clearRetry()
+        // Token is one-time; mint a fresh one before retrying the call.
         retryTimerRef.current = window.setTimeout(() => {
-          if (!disposedRef.current && peerRef.current && sessionRef.current) {
-            placeCall(
-              peerRef.current,
-              sessionRef.current.peerId,
-              sessionRef.current.callToken,
-            )
-          }
+          void (async () => {
+            if (disposedRef.current || !peerRef.current || !roomCodeRef.current) return
+            const fresh = await refreshCallToken(roomCodeRef.current)
+            if (!fresh || disposedRef.current || !peerRef.current) return
+            placeCall(peerRef.current, fresh.peerId, fresh.callToken)
+          })()
         }, 2000)
       })
 
@@ -107,7 +134,7 @@ export function useViewerSession(): ViewerSession {
         setError('A conexão com a sala caiu. Tentando de novo…')
       })
     },
-    [clearRetry],
+    [clearRetry, refreshCallToken],
   )
 
   const join = useCallback(
@@ -115,6 +142,7 @@ export function useViewerSession(): ViewerSession {
       disposedRef.current = false
       setError(null)
       setStatus('connecting')
+      roomCodeRef.current = code
       setRoomCode(code)
       cleanup()
 
@@ -128,14 +156,7 @@ export function useViewerSession(): ViewerSession {
       })
 
       if (!joined.ok) {
-        const message =
-          joined.status === 401
-            ? 'Faça login no Cursor para entrar na sala.'
-            : joined.status === 403
-              ? 'Somente pessoas com acesso ao app podem assistir.'
-              : joined.error === 'room_not_found'
-                ? 'Sala não encontrada. Confira o código.'
-                : 'Não foi possível entrar na sala.'
+        const message = joinErrorMessage(joined.status, joined.error)
         setError(message)
         setStatus('error')
         throw new Error(message)
