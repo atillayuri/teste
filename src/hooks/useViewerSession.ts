@@ -4,6 +4,8 @@ import { apiJson } from '../lib/clientRoom'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
+const getPeerOptions = () => peerOptions()
+
 export type ViewerStatus =
   | 'idle'
   | 'connecting'
@@ -139,9 +141,18 @@ export function useViewerSession(): ViewerSession {
           setError('Não foi possível entrar nesta sala.')
           setStatus('error')
         }
+        if (data?.type === 'join-accepted') {
+          // Ask host to push media again in case the first call was missed.
+          clearRetry()
+          retryTimerRef.current = window.setTimeout(() => {
+            if (disposedRef.current || !connRef.current?.open) return
+            connRef.current.send({ type: 'request-media' })
+          }, 2500)
+        }
         if (data?.type === 'share-started') {
           // Host will re-call; keep waiting UI until media arrives.
           setStatus('waiting')
+          if (conn.open) conn.send({ type: 'request-media' })
         }
       })
 
@@ -198,7 +209,7 @@ export function useViewerSession(): ViewerSession {
       }
 
       await new Promise<void>((resolve, reject) => {
-        const peer = new Peer(peerOptions)
+        const peer = new Peer(getPeerOptions())
         peerRef.current = peer
 
         peer.on('open', () => {

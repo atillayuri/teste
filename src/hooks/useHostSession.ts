@@ -10,6 +10,8 @@ import {
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
+const getPeerOptions = () => peerOptions()
+
 export type HostStatus =
   | 'idle'
   | 'connecting'
@@ -30,7 +32,7 @@ type HostSession = {
   endSession: () => void
 }
 
-type JoinPayload = { type: 'join'; callToken?: string }
+type JoinPayload = { type: 'join' | 'request-media'; callToken?: string }
 
 export function useHostSession(): HostSession {
   const [status, setStatus] = useState<HostStatus>('idle')
@@ -268,7 +270,7 @@ export function useHostSession(): HostSession {
     setRoomCode(code)
 
     await new Promise<void>((resolve, reject) => {
-      const peer = new Peer(peerId, peerOptions)
+      const peer = new Peer(peerId, getPeerOptions())
       peerRef.current = peer
 
       peer.on('open', () => {
@@ -289,6 +291,9 @@ export function useHostSession(): HostSession {
           const data = raw as JoinPayload
           if (data?.type === 'join' && typeof data.callToken === 'string') {
             void acceptViewer(conn, data.callToken)
+          }
+          if (data?.type === 'request-media' && viewersRef.current.has(conn.peer)) {
+            pushMediaToViewer(conn.peer)
           }
         })
 
@@ -376,6 +381,7 @@ export function useHostSession(): HostSession {
     cleanupPeer,
     ensurePlaceholder,
     outboundStream,
+    pushMediaToViewer,
     syncViewerCount,
   ])
 
