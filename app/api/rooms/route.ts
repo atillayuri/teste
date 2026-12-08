@@ -1,5 +1,5 @@
 import { json, requirePerson } from '../../../src/lib/auth'
-import { createRoom, endRoom, RoomLimitError } from '../../../src/lib/rooms'
+import { createRoom, endRoom } from '../../../src/lib/rooms'
 
 export const dynamic = 'force-dynamic'
 
@@ -10,10 +10,7 @@ export async function POST(request: Request) {
   try {
     const room = await createRoom(identity.sub, identity.stage)
     return json({ code: room.code, peerId: room.peerId, stage: identity.stage })
-  } catch (err) {
-    if (err instanceof RoomLimitError) {
-      return json({ error: err.code }, 429)
-    }
+  } catch {
     return json({ error: 'room_create_failed' }, 500)
   }
 }

@@ -16,20 +16,6 @@ type RoomRow = {
   expires_at: string | Date
 }
 
-export const MAX_ACTIVE_ROOMS_PER_HOST = 3
-export const MAX_ROOMS_CREATED_PER_HOUR = 8
-export const MAX_JOINS_PER_5_MIN = 20
-
-export class RoomLimitError extends Error {
-  readonly code: 'active_room_limit' | 'create_rate_limit' | 'join_rate_limit'
-
-  constructor(code: RoomLimitError['code']) {
-    super(code)
-    this.name = 'RoomLimitError'
-    this.code = code
-  }
-}
-
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
   await sql(`delete from rooms where stage = $1 and expires_at <= now()`, [stage])
 }
@@ -39,26 +25,6 @@ export async function createRoom(
   stage: IdentityStage,
 ): Promise<{ code: string; peerId: string }> {
   await purgeExpired(stage)
-
-  const active = await sql<{ count: string | number }>(
-    `select count(*)::int as count
-     from rooms
-     where host_sub = $1 and stage = $2 and expires_at > now()`,
-    [hostSub, stage],
-  )
-  if (Number(active[0]?.count ?? 0) >= MAX_ACTIVE_ROOMS_PER_HOST) {
-    throw new RoomLimitError('active_room_limit')
-  }
-
-  const recent = await sql<{ count: string | number }>(
-    `select count(*)::int as count
-     from rooms
-     where host_sub = $1 and stage = $2 and created_at > now() - interval '1 hour'`,
-    [hostSub, stage],
-  )
-  if (Number(recent[0]?.count ?? 0) >= MAX_ROOMS_CREATED_PER_HOUR) {
-    throw new RoomLimitError('create_rate_limit')
-  }
 
   const expiresAt = new Date(Date.now() + ROOM_TTL_MS).toISOString()
 
@@ -99,18 +65,6 @@ export async function issueCallToken(
   stage: IdentityStage,
 ): Promise<string> {
   await purgeExpired(stage)
-
-  const recentJoins = await sql<{ count: string | number }>(
-    `select count(*)::int as count
-     from call_tokens
-     where viewer_sub = $1
-       and stage = $2
-       and created_at > now() - interval '5 minutes'`,
-    [viewerSub, stage],
-  )
-  if (Number(recentJoins[0]?.count ?? 0) >= MAX_JOINS_PER_5_MIN) {
-    throw new RoomLimitError('join_rate_limit')
-  }
 
   const token = createCallToken()
   const expiresAt = new Date(Date.now() + TOKEN_TTL_MS).toISOString()

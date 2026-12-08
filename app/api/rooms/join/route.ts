@@ -1,10 +1,6 @@
 import { json, requirePerson } from '../../../../src/lib/auth'
 import { normalizeRoomCode } from '../../../../src/lib/roomCodes'
-import {
-  getActiveRoom,
-  issueCallToken,
-  RoomLimitError,
-} from '../../../../src/lib/rooms'
+import { getActiveRoom, issueCallToken } from '../../../../src/lib/rooms'
 
 export const dynamic = 'force-dynamic'
 
@@ -33,10 +29,7 @@ export async function POST(request: Request) {
       callToken,
       stage: identity.stage,
     })
-  } catch (err) {
-    if (err instanceof RoomLimitError) {
-      return json({ error: err.code }, 429)
-    }
+  } catch {
     return json({ error: 'join_failed' }, 500)
   }
 }
