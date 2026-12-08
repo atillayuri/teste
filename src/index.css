@@ -1,0 +1,70 @@
+:root {
+  --bg-0: #e8f0ef;
+  --bg-1: #d5e6e3;
+  --ink: #102526;
+  --ink-soft: #3d5657;
+  --brand: #0f3d3e;
+  --brand-deep: #0a2a2b;
+  --accent: #c9842a;
+  --accent-soft: #f0c75e;
+  --surface: rgba(255, 255, 255, 0.72);
+  --surface-strong: #ffffff;
+  --line: rgba(16, 37, 38, 0.12);
+  --danger: #b42318;
+  --ok: #1f7a4c;
+  --shadow: 0 24px 60px rgba(15, 61, 62, 0.12);
+  --radius: 18px;
+  --font-display: 'Syne', sans-serif;
+  --font-body: 'Outfit', sans-serif;
+  color: var(--ink);
+  background: var(--bg-0);
+  font-family: var(--font-body);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  background:
+    radial-gradient(1200px 700px at 12% -10%, rgba(240, 199, 94, 0.28), transparent 55%),
+    radial-gradient(900px 600px at 100% 0%, rgba(15, 61, 62, 0.16), transparent 50%),
+    linear-gradient(160deg, var(--bg-0), var(--bg-1) 55%, #f7f3e8);
+  color: var(--ink);
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+a {
+  color: inherit;
+}
+
+img,
+video {
+  max-width: 100%;
+}
+
+::selection {
+  background: rgba(201, 132, 42, 0.25);
+}
