@@ -44,11 +44,13 @@ function BrandMark() {
 function VideoSurface({
   stream,
   muted,
+  volume = 1,
   emptyTitle,
   emptyHint,
 }: {
   stream: MediaStream | null
   muted?: boolean
+  volume?: number
   emptyTitle: string
   emptyHint: string
 }) {
@@ -63,19 +65,70 @@ function VideoSurface({
     }
   }, [stream])
 
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    el.volume = Math.min(1, Math.max(0, volume))
+    el.muted = muted === true || volume === 0
+  }, [muted, volume])
+
   const hasLiveVideo =
     !!stream &&
     stream.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted)
 
   return (
     <div className="video-frame">
-      <video ref={videoRef} autoPlay playsInline muted={muted} />
+      <video ref={videoRef} autoPlay playsInline muted={muted === true || volume === 0} />
       {!hasLiveVideo && (
         <div className="video-empty">
           <strong>{emptyTitle}</strong>
           <span>{emptyHint}</span>
         </div>
       )}
+    </div>
+  )
+}
+
+function AudioControls({
+  volume,
+  muted,
+  disabled,
+  onVolumeChange,
+  onToggleMute,
+}: {
+  volume: number
+  muted: boolean
+  disabled?: boolean
+  onVolumeChange: (value: number) => void
+  onToggleMute: () => void
+}) {
+  const silent = muted || volume === 0
+
+  return (
+    <div className="audio-controls" aria-label="Áudio da transmissão">
+      <button
+        className="btn btn-secondary audio-mute-btn"
+        type="button"
+        onClick={onToggleMute}
+        disabled={disabled}
+        aria-pressed={silent}
+        title={silent ? 'Ativar áudio' : 'Silenciar'}
+      >
+        {silent ? 'Ativar áudio' : 'Silenciar'}
+      </button>
+      <label className="audio-slider">
+        <span>Volume</span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={silent ? 0 : Math.round(volume * 100)}
+          disabled={disabled}
+          onChange={(event) => onVolumeChange(Number(event.target.value) / 100)}
+          aria-label="Ajustar volume da transmissão"
+        />
+      </label>
     </div>
   )
 }
@@ -290,6 +343,30 @@ function ViewerRoom({
   onLeave: () => void
 }) {
   const watching = status === 'watching'
+  const [volume, setVolume] = useState(1)
+  const [muted, setMuted] = useState(false)
+  const lastVolume = useRef(1)
+
+  const onVolumeChange = (value: number) => {
+    setVolume(value)
+    if (value > 0) {
+      lastVolume.current = value
+      setMuted(false)
+    } else {
+      setMuted(true)
+    }
+  }
+
+  const onToggleMute = () => {
+    if (muted || volume === 0) {
+      const restored = lastVolume.current > 0 ? lastVolume.current : 1
+      setVolume(restored)
+      setMuted(false)
+    } else {
+      lastVolume.current = volume
+      setMuted(true)
+    }
+  }
 
   return (
     <section className="stage">
@@ -305,6 +382,8 @@ function ViewerRoom({
 
       <VideoSurface
         stream={remoteStream}
+        volume={volume}
+        muted={muted}
         emptyTitle="Aguardando a tela"
         emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
       />
@@ -314,6 +393,13 @@ function ViewerRoom({
           <span className={`status-dot ${watching ? 'live' : ''}`} />
           {watching ? 'Conectado' : 'Na sala'}
         </span>
+        <AudioControls
+          volume={volume}
+          muted={muted}
+          disabled={!remoteStream}
+          onVolumeChange={onVolumeChange}
+          onToggleMute={onToggleMute}
+        />
       </div>
       {error && <div className="error-banner">{error}</div>}
     </section>

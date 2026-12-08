@@ -324,6 +324,34 @@
   align-items: center;
 }
 
+.audio-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-left: auto;
+}
+
+.audio-mute-btn {
+  padding: 0.65rem 1rem;
+}
+
+.audio-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+  font-weight: 600;
+  min-width: min(220px, 70vw);
+}
+
+.audio-slider input[type='range'] {
+  flex: 1;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;
