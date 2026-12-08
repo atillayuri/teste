@@ -4,6 +4,8 @@ import { apiJson } from '../lib/clientRoom'
 import {
   captureDisplayStream,
   DisplayCaptureError,
+  preferNativeVideoTrack,
+  unlockSenderNativeResolution,
 } from '../lib/displayCapture'
 import { peerOptions } from '../lib/peerConfig'
 
@@ -86,10 +88,14 @@ export function useHostSession(): HostSession {
 
   const publishStream = useCallback(
     (stream: MediaStream) => {
-      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      const videoTrack = stream.getVideoTracks()[0]
+      videoTrack?.addEventListener('ended', () => {
         cleanupStream()
         setStatus((prev) => (prev === 'idle' ? prev : 'ready'))
       })
+      if (videoTrack) {
+        void preferNativeVideoTrack(videoTrack)
+      }
 
       streamRef.current = stream
       setLocalStream(stream)
@@ -97,18 +103,20 @@ export function useHostSession(): HostSession {
 
       for (const call of callsRef.current.values()) {
         const senders = call.peerConnection?.getSenders?.() ?? []
-        const videoTrack = stream.getVideoTracks()[0]
         const audioTrack = stream.getAudioTracks()[0]
         for (const sender of senders) {
           if (sender.track?.kind === 'video' && videoTrack) {
-            void sender.replaceTrack(videoTrack)
+            void sender.replaceTrack(videoTrack).then(() =>
+              unlockSenderNativeResolution(sender),
+            )
           }
           if (sender.track?.kind === 'audio' && audioTrack) {
             void sender.replaceTrack(audioTrack)
           }
         }
         if (videoTrack && senders.every((s) => s.track?.kind !== 'video')) {
-          void call.peerConnection?.addTrack?.(videoTrack, stream)
+          const sender = call.peerConnection?.addTrack?.(videoTrack, stream)
+          if (sender) void unlockSenderNativeResolution(sender)
         }
       }
     },
@@ -139,8 +147,9 @@ export function useHostSession(): HostSession {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 3840 },
+          height: { ideal: 2160 },
+          frameRate: { ideal: 60 },
         },
         audio: true,
       })
@@ -228,6 +237,15 @@ export function useHostSession(): HostSession {
 
           const stream = streamRef.current ?? new MediaStream()
           call.answer(stream)
+
+          const unlock = () => {
+            const senders = call.peerConnection?.getSenders?.() ?? []
+            for (const sender of senders) {
+              void unlockSenderNativeResolution(sender)
+            }
+          }
+          unlock()
+          call.peerConnection?.addEventListener?.('connectionstatechange', unlock)
 
           call.on('close', () => {
             callsRef.current.delete(call.peer)

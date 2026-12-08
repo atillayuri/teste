@@ -283,6 +283,7 @@
   background: #071617;
   display: block;
   min-height: min(62dvh, 720px);
+  image-rendering: auto;
 }
 
 .video-empty {

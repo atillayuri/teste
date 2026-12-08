@@ -24,6 +24,17 @@ function isIos(): boolean {
   return /iPhone|iPad|iPod/i.test(navigator.userAgent)
 }
 
+function nativeDisplaySize(): { width: number; height: number } {
+  if (typeof window === 'undefined') {
+    return { width: 3840, height: 2160 }
+  }
+  const dpr = window.devicePixelRatio || 1
+  return {
+    width: Math.max(1, Math.round(window.screen.width * dpr)),
+    height: Math.max(1, Math.round(window.screen.height * dpr)),
+  }
+}
+
 /** Whether this browser can attempt screen capture. */
 export function canAttemptDisplayCapture(): boolean {
   return (
@@ -72,9 +83,52 @@ function userFacingMessage(reason: DisplayCaptureFailure): string {
   }
 }
 
+/** Prefer full native pixels and sharp text for screen share. */
+export async function preferNativeVideoTrack(
+  track: MediaStreamTrack,
+): Promise<void> {
+  if (track.kind !== 'video') return
+
+  try {
+    track.contentHint = 'detail'
+  } catch {
+    // Older browsers may not support contentHint.
+  }
+
+  const { width, height } = nativeDisplaySize()
+  try {
+    await track.applyConstraints({
+      width: { ideal: width },
+      height: { ideal: height },
+      frameRate: { ideal: 60, max: 60 },
+    })
+  } catch {
+    // Keep the track's native capture settings.
+  }
+}
+
+/** Keep WebRTC from downscaling the shared screen. */
+export async function unlockSenderNativeResolution(
+  sender: RTCRtpSender,
+): Promise<void> {
+  if (sender.track?.kind !== 'video') return
+  try {
+    const params = sender.getParameters()
+    const encodings = params.encodings?.length ? params.encodings : [{}]
+    for (const encoding of encodings) {
+      encoding.scaleResolutionDownBy = 1
+      encoding.maxBitrate = 12_000_000
+      encoding.maxFramerate = 60
+    }
+    params.encodings = encodings
+    await sender.setParameters(params)
+  } catch {
+    // Browser may reject parameter tweaks; capture still proceeds.
+  }
+}
+
 /**
- * Try getDisplayMedia with progressive fallbacks.
- * Many mobile browsers reject audio:true or strict video constraints.
+ * Try getDisplayMedia with progressive fallbacks, preferring native resolution.
  */
 export async function captureDisplayStream(): Promise<MediaStream> {
   if (typeof window !== 'undefined' && !window.isSecureContext) {
@@ -88,31 +142,46 @@ export async function captureDisplayStream(): Promise<MediaStream> {
     throw new DisplayCaptureError('unsupported', userFacingMessage('unsupported'))
   }
 
+  const { width, height } = nativeDisplaySize()
+
   const attempts: DisplayMediaStreamOptions[] = [
-    // Prefer simple constraints first — best chance on Chrome Android / Safari iOS.
-    { video: true, audio: false },
-    { video: true, audio: true },
     {
       video: {
-        frameRate: { ideal: 30 },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
+        width: { ideal: width },
+        height: { ideal: height },
+        frameRate: { ideal: 60, max: 60 },
       },
       audio: false,
+      // @ts-expect-error preferCurrentTab is Chromium-only
+      preferCurrentTab: false,
     },
+    {
+      video: {
+        width: { ideal: width },
+        height: { ideal: height },
+        frameRate: { ideal: 30 },
+      },
+      audio: true,
+    },
+    { video: true, audio: false },
+    { video: true, audio: true },
   ]
 
   let lastError: unknown
 
   for (const constraints of attempts) {
     try {
-      return await navigator.mediaDevices.getDisplayMedia(constraints)
+      const stream = await navigator.mediaDevices.getDisplayMedia(constraints)
+      const videoTrack = stream.getVideoTracks()[0]
+      if (videoTrack) {
+        await preferNativeVideoTrack(videoTrack)
+      }
+      return stream
     } catch (err) {
       lastError = err
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         throw new DisplayCaptureError('denied', userFacingMessage('denied'))
       }
-      // NotSupportedError / TypeError / AbortError → try next constraint set
     }
   }
 
