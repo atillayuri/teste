@@ -10,7 +10,7 @@ import {
   normalizeRoomCode,
   readSalaFromUrl,
 } from '../lib/clientRoom'
-import { displayCaptureSupportHint } from '../lib/displayCapture'
+import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
 
 type Mode = 'home' | 'host' | 'viewer'
 
@@ -179,11 +179,15 @@ function HostRoom({
   onEnd: () => void
 }) {
   const [copied, setCopied] = useState(false)
-  const [supportHint, setSupportHint] = useState<string | null>(null)
+  const [support, setSupport] = useState<CaptureSupport>({
+    canShareScreen: true,
+    preferCamera: false,
+    tip: null,
+  })
   const sharing = status === 'sharing'
 
   useEffect(() => {
-    setSupportHint(displayCaptureSupportHint())
+    setSupport(getCaptureSupport())
   }, [])
 
   const copyInvite = async () => {
@@ -196,6 +200,10 @@ function HostRoom({
       window.prompt('Copie o link da sala:', link)
     }
   }
+
+  const emptyHint = support.preferCamera
+    ? 'Neste iPhone, toque em Usar câmera para transmitir agora. A tela do sistema só funciona no Safari.'
+    : 'No computador: inicie o compartilhamento e escolha a janela. No celular: use a câmera se a tela não estiver disponível.'
 
   return (
     <section className="stage">
@@ -221,8 +229,10 @@ function HostRoom({
       <VideoSurface
         stream={localStream}
         muted
-        emptyTitle="Tela ainda não compartilhada"
-        emptyHint="No computador: inicie o compartilhamento e escolha a janela. No celular: use a câmera se a tela não estiver disponível."
+        emptyTitle={
+          support.preferCamera ? 'Pronto para usar a câmera' : 'Tela ainda não compartilhada'
+        }
+        emptyHint={emptyHint}
       />
 
       <div className="stage-actions">
@@ -231,14 +241,27 @@ function HostRoom({
           {sharing ? 'Ao vivo' : 'Sala pronta'}
         </span>
         {!sharing ? (
-          <>
-            <button className="btn btn-primary" type="button" onClick={onShare}>
-              Iniciar compartilhamento
-            </button>
-            <button className="btn btn-secondary" type="button" onClick={onCamera}>
-              Usar câmera
-            </button>
-          </>
+          support.preferCamera || !support.canShareScreen ? (
+            <>
+              <button className="btn btn-primary" type="button" onClick={onCamera}>
+                Usar câmera
+              </button>
+              {support.canShareScreen && (
+                <button className="btn btn-secondary" type="button" onClick={onShare}>
+                  Compartilhar tela
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button className="btn btn-primary" type="button" onClick={onShare}>
+                Iniciar compartilhamento
+              </button>
+              <button className="btn btn-secondary" type="button" onClick={onCamera}>
+                Usar câmera
+              </button>
+            </>
+          )
         ) : (
           <button className="btn btn-secondary" type="button" onClick={onStopShare}>
             Parar transmissão
@@ -248,8 +271,8 @@ function HostRoom({
           Encerrar sala
         </button>
       </div>
-      {supportHint && !sharing && !error && (
-        <div className="info-banner">{supportHint}</div>
+      {support.tip && !sharing && !error && (
+        <div className="info-banner">{support.tip}</div>
       )}
       {error && <div className="error-banner">{error}</div>}
     </section>

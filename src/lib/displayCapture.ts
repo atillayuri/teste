@@ -14,14 +14,25 @@ export class DisplayCaptureError extends Error {
   }
 }
 
-function isMobileBrowser(): boolean {
+export function isMobileBrowser(): boolean {
   if (typeof navigator === 'undefined') return false
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
 }
 
-function isIos(): boolean {
+export function isIos(): boolean {
   if (typeof navigator === 'undefined') return false
-  return /iPhone|iPad|iPod/i.test(navigator.userAgent)
+  // iPadOS 13+ may report as Mac; check touch points too.
+  const ua = navigator.userAgent
+  if (/iPhone|iPad|iPod/i.test(ua)) return true
+  return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
+}
+
+/** Chrome/Firefox/Edge on iOS — all use WebKit but usually without getDisplayMedia. */
+export function isIosNonSafari(): boolean {
+  if (!isIos()) return false
+  const ua = navigator.userAgent
+  // CriOS = Chrome iOS, FxiOS = Firefox, EdgiOS = Edge. Safari has Version/… Mobile/… without those.
+  return /CriOS|FxiOS|EdgiOS|OPiOS|YaBrowser/i.test(ua)
 }
 
 function nativeDisplaySize(): { width: number; height: number } {
@@ -44,42 +55,89 @@ export function canAttemptDisplayCapture(): boolean {
   )
 }
 
-export function displayCaptureSupportHint(): string | null {
-  if (typeof window === 'undefined') return null
+export type CaptureSupport = {
+  canShareScreen: boolean
+  preferCamera: boolean
+  tip: string | null
+}
+
+export function getCaptureSupport(): CaptureSupport {
+  if (typeof window === 'undefined') {
+    return { canShareScreen: false, preferCamera: false, tip: null }
+  }
+
   if (!window.isSecureContext) {
-    return 'A captura de tela só funciona em conexão segura (HTTPS).'
-  }
-  if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
-    if (isIos()) {
-      return 'Neste iPhone/iPad, abra no Safari (iOS 17 ou superior) para transmitir, ou use um computador com Chrome ou Edge. Assistir salas neste aparelho continua ok.'
+    return {
+      canShareScreen: false,
+      preferCamera: false,
+      tip: 'A captura só funciona em conexão segura (HTTPS).',
     }
-    if (isMobileBrowser()) {
-      return 'Neste celular, use o Chrome atualizado no Android ou um computador para transmitir a tela.'
-    }
-    return 'Este navegador não oferece compartilhamento de tela. Use Chrome, Edge ou Firefox no computador.'
   }
-  return null
+
+  const canShareScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+
+  if (canShareScreen) {
+    return { canShareScreen: true, preferCamera: false, tip: null }
+  }
+
+  if (isIosNonSafari()) {
+    return {
+      canShareScreen: false,
+      preferCamera: true,
+      tip: 'No Chrome (e outros apps) do iPhone a Apple não libera a tela do sistema. Use a câmera aqui, ou abra este link no Safari para compartilhar a tela.',
+    }
+  }
+
+  if (isIos()) {
+    return {
+      canShareScreen: false,
+      preferCamera: true,
+      tip: 'Neste aparelho a tela do sistema não está disponível neste modo. Toque em Usar câmera para transmitir agora.',
+    }
+  }
+
+  if (isMobileBrowser()) {
+    return {
+      canShareScreen: false,
+      preferCamera: true,
+      tip: 'Neste celular a captura de tela não está disponível. Use a câmera ou transmita de um computador.',
+    }
+  }
+
+  return {
+    canShareScreen: false,
+    preferCamera: false,
+    tip: 'Este navegador não oferece compartilhamento de tela. Use Chrome, Edge ou Firefox no computador.',
+  }
+}
+
+/** @deprecated use getCaptureSupport().tip */
+export function displayCaptureSupportHint(): string | null {
+  return getCaptureSupport().tip
 }
 
 function userFacingMessage(reason: DisplayCaptureFailure): string {
   switch (reason) {
     case 'denied':
-      return 'Permissão de tela negada. Toque de novo em Iniciar e permita o compartilhamento.'
+      return 'Permissão de tela negada. Toque de novo e permita o compartilhamento.'
     case 'secure_context':
       return 'A captura de tela só funciona em HTTPS.'
     case 'unsupported':
+      if (isIosNonSafari()) {
+        return 'O Chrome no iPhone não captura a tela do sistema. Toque em Usar câmera, ou abra o Lume no Safari.'
+      }
       return (
-        displayCaptureSupportHint() ??
+        getCaptureSupport().tip ??
         'Este navegador não oferece compartilhamento de tela.'
       )
     default:
-      if (isIos()) {
-        return 'O Chrome no iPhone não consegue capturar a tela. Abra este link no Safari (iOS 17+) ou transmita de um computador com Chrome/Edge.'
+      if (isIosNonSafari()) {
+        return 'Não deu para capturar a tela neste app. Use a câmera ou abra no Safari.'
       }
       if (isMobileBrowser()) {
-        return 'Não foi possível capturar a tela neste celular. No Android, atualize o Chrome; no iPhone, use o Safari ou um computador.'
+        return 'Não foi possível capturar a tela. Use a câmera ou um computador.'
       }
-      return 'Não foi possível capturar a tela. Tente o Chrome ou Edge no computador e permita o compartilhamento.'
+      return 'Não foi possível capturar a tela. Tente o Chrome ou Edge no computador.'
   }
 }
 
