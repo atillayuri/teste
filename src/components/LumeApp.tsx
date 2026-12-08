@@ -41,6 +41,34 @@ function BrandMark() {
   )
 }
 
+function useFullscreen(targetRef: RefObject<HTMLElement | null>) {
+  const [isFullscreen, setIsFullscreen] = useState(false)
+
+  useEffect(() => {
+    const onChange = () => {
+      setIsFullscreen(document.fullscreenElement === targetRef.current)
+    }
+    document.addEventListener('fullscreenchange', onChange)
+    return () => document.removeEventListener('fullscreenchange', onChange)
+  }, [targetRef])
+
+  const toggleFullscreen = async () => {
+    const el = targetRef.current
+    if (!el) return
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else {
+        await el.requestFullscreen()
+      }
+    } catch {
+      // Browser may block fullscreen without a gesture or support.
+    }
+  }
+
+  return { isFullscreen, toggleFullscreen }
+}
+
 function VideoSurface({
   stream,
   muted,
@@ -48,6 +76,9 @@ function VideoSurface({
   emptyTitle,
   emptyHint,
   videoRef,
+  frameRef,
+  onToggleFullscreen,
+  isFullscreen,
 }: {
   stream: MediaStream | null
   muted?: boolean
@@ -55,9 +86,14 @@ function VideoSurface({
   emptyTitle: string
   emptyHint: string
   videoRef?: RefObject<HTMLVideoElement | null>
+  frameRef?: RefObject<HTMLDivElement | null>
+  onToggleFullscreen?: () => void
+  isFullscreen?: boolean
 }) {
   const localRef = useRef<HTMLVideoElement>(null)
+  const localFrameRef = useRef<HTMLDivElement>(null)
   const ref = videoRef ?? localRef
+  const shellRef = frameRef ?? localFrameRef
 
   useEffect(() => {
     const el = ref.current
@@ -91,7 +127,7 @@ function VideoSurface({
     })
 
   return (
-    <div className="video-frame">
+    <div className={`video-frame ${isFullscreen ? 'is-fullscreen' : ''}`} ref={shellRef}>
       <video ref={ref} autoPlay playsInline muted={muted === true || volume === 0} />
       {!hasLiveVideo && (
         <div className="video-empty">
@@ -99,29 +135,45 @@ function VideoSurface({
           <span>{emptyHint}</span>
         </div>
       )}
+      {onToggleFullscreen && (
+        <button
+          className="btn btn-secondary video-fullscreen-btn"
+          type="button"
+          onClick={() => void onToggleFullscreen()}
+          title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+        >
+          {isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+        </button>
+      )}
     </div>
   )
 }
 
-function AudioControls({
+function MediaControls({
   volume,
   muted,
   disabled,
-  hasRemoteAudio,
+  hasStreamAudio,
+  audioHint,
+  isFullscreen,
   onVolumeChange,
   onToggleMute,
+  onToggleFullscreen,
 }: {
   volume: number
   muted: boolean
   disabled?: boolean
-  hasRemoteAudio?: boolean
+  hasStreamAudio?: boolean
+  audioHint?: string
+  isFullscreen?: boolean
   onVolumeChange: (value: number) => void
   onToggleMute: () => void
+  onToggleFullscreen: () => void
 }) {
   const silent = muted || volume === 0
 
   return (
-    <div className="audio-bar" aria-label="Áudio da transmissão">
+    <div className="media-bar" aria-label="Controles da transmissão">
       <button
         className={`btn ${silent ? 'btn-primary' : 'btn-secondary'} audio-mute-btn`}
         type="button"
@@ -146,13 +198,62 @@ function AudioControls({
         />
         <strong>{silent ? 0 : Math.round(volume * 100)}%</strong>
       </label>
-      {hasRemoteAudio === false && (
-        <span className="audio-hint">
-          Sem áudio nesta live (o anfitrião precisa marcar “Compartilhar áudio” no Chrome).
-        </span>
+      <button
+        className="btn btn-secondary"
+        type="button"
+        onClick={onToggleFullscreen}
+        title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+      >
+        {isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+      </button>
+      {hasStreamAudio === false && audioHint && (
+        <span className="audio-hint">{audioHint}</span>
       )}
     </div>
   )
+}
+
+function useMediaMonitor(defaultMuted = true) {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const frameRef = useRef<HTMLDivElement>(null)
+  const [volume, setVolume] = useState(1)
+  const [muted, setMuted] = useState(defaultMuted)
+  const lastVolume = useRef(1)
+  const { isFullscreen, toggleFullscreen } = useFullscreen(frameRef)
+
+  const onVolumeChange = (value: number) => {
+    setVolume(value)
+    if (value > 0) {
+      lastVolume.current = value
+      setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
+    } else {
+      setMuted(true)
+    }
+  }
+
+  const onToggleMute = () => {
+    if (muted || volume === 0) {
+      const restored = lastVolume.current > 0 ? lastVolume.current : 1
+      setVolume(restored)
+      setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
+    } else {
+      lastVolume.current = volume
+      setMuted(true)
+    }
+  }
+
+  return {
+    videoRef,
+    frameRef,
+    volume,
+    muted,
+    isFullscreen,
+    onVolumeChange,
+    onToggleMute,
+    toggleFullscreen,
+  }
 }
 
 function Home({
@@ -257,6 +358,10 @@ function HostRoom({
     tip: null,
   })
   const sharing = status === 'sharing'
+  const media = useMediaMonitor(true)
+  const hasLocalAudio =
+    !!localStream &&
+    localStream.getAudioTracks().some((track) => track.readyState === 'live')
 
   useEffect(() => {
     setSupport(getCaptureSupport())
@@ -300,11 +405,32 @@ function HostRoom({
 
       <VideoSurface
         stream={localStream}
-        muted
+        volume={media.volume}
+        muted={media.muted}
+        videoRef={media.videoRef}
+        frameRef={media.frameRef}
+        isFullscreen={media.isFullscreen}
+        onToggleFullscreen={media.toggleFullscreen}
         emptyTitle={
           support.preferCamera ? 'Pronto para usar a câmera' : 'Tela ainda não compartilhada'
         }
         emptyHint={emptyHint}
+      />
+
+      <MediaControls
+        volume={media.volume}
+        muted={media.muted}
+        disabled={!sharing}
+        hasStreamAudio={sharing ? hasLocalAudio : undefined}
+        audioHint={
+          sharing && !hasLocalAudio
+            ? 'Sem áudio capturado. Pare e inicie de novo marcando “Compartilhar áudio” no Chrome.'
+            : 'Monitorar o áudio aqui pode gerar eco se o som do sistema estiver ligado.'
+        }
+        isFullscreen={media.isFullscreen}
+        onVolumeChange={media.onVolumeChange}
+        onToggleMute={media.onToggleMute}
+        onToggleFullscreen={() => void media.toggleFullscreen()}
       />
 
       <div className="stage-actions">
@@ -371,38 +497,11 @@ function ViewerRoom({
   onLeave: () => void
 }) {
   const watching = status === 'watching'
-  const videoRef = useRef<HTMLVideoElement>(null)
-  // Start muted so autoplay works; user enables sound with a click.
-  const [volume, setVolume] = useState(1)
-  const [muted, setMuted] = useState(true)
-  const lastVolume = useRef(1)
+  const media = useMediaMonitor(true)
 
   const hasRemoteAudio =
     !!remoteStream &&
     remoteStream.getAudioTracks().some((track) => track.readyState === 'live')
-
-  const onVolumeChange = (value: number) => {
-    setVolume(value)
-    if (value > 0) {
-      lastVolume.current = value
-      setMuted(false)
-      void videoRef.current?.play().catch(() => undefined)
-    } else {
-      setMuted(true)
-    }
-  }
-
-  const onToggleMute = () => {
-    if (muted || volume === 0) {
-      const restored = lastVolume.current > 0 ? lastVolume.current : 1
-      setVolume(restored)
-      setMuted(false)
-      void videoRef.current?.play().catch(() => undefined)
-    } else {
-      lastVolume.current = volume
-      setMuted(true)
-    }
-  }
 
   return (
     <section className="stage">
@@ -418,20 +517,26 @@ function ViewerRoom({
 
       <VideoSurface
         stream={remoteStream}
-        volume={volume}
-        muted={muted}
-        videoRef={videoRef}
+        volume={media.volume}
+        muted={media.muted}
+        videoRef={media.videoRef}
+        frameRef={media.frameRef}
+        isFullscreen={media.isFullscreen}
+        onToggleFullscreen={media.toggleFullscreen}
         emptyTitle="Aguardando a tela"
         emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
       />
 
-      <AudioControls
-        volume={volume}
-        muted={muted}
+      <MediaControls
+        volume={media.volume}
+        muted={media.muted}
         disabled={!watching && !remoteStream}
-        hasRemoteAudio={watching ? hasRemoteAudio : undefined}
-        onVolumeChange={onVolumeChange}
-        onToggleMute={onToggleMute}
+        hasStreamAudio={watching ? hasRemoteAudio : undefined}
+        audioHint="Sem áudio nesta live (o anfitrião precisa marcar “Compartilhar áudio” no Chrome)."
+        isFullscreen={media.isFullscreen}
+        onVolumeChange={media.onVolumeChange}
+        onToggleMute={media.onToggleMute}
+        onToggleFullscreen={() => void media.toggleFullscreen()}
       />
 
       <div className="stage-actions">
