@@ -12,6 +12,10 @@ Publique o app como **privado** ou **equipe**. Criar ou entrar em salas exige lo
 - **STUN do Google:** ajuda os navegadores a atravessar NAT.
 - O áudio/vídeo da tela trafega peer-to-peer entre os participantes.
 
+## PWA
+
+O app inclui `manifest.webmanifest` e service worker (`/sw.js`) para instalação na tela inicial. APIs de sala não são cacheadas.
+
 ## Desenvolvimento
 
 ```bash

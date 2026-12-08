@@ -416,6 +416,7 @@ export default function LumeApp() {
 
       {mode === 'home' && (
         <p className="footer-note">
+          App instalável (PWA): no celular, use “Adicionar à tela inicial”.
           Publique como <strong>privado</strong> ou <strong>equipe</strong>. A
           sinalização usa o PeerServer público do PeerJS; o áudio/vídeo vai
           peer-to-peer com servidores STUN do Google. Só quem está autenticado no
