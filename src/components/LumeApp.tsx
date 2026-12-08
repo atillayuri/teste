@@ -1,11 +1,24 @@
+'use client'
+
 import { useEffect, useRef, useState, useTransition } from 'react'
 import type { FormEvent } from 'react'
-import './App.css'
-import { useHostSession } from './hooks/useHostSession'
-import { useViewerSession } from './hooks/useViewerSession'
-import { inviteUrl, normalizeRoomCode, readSalaFromUrl } from './lib/room'
+import { useHostSession } from '../hooks/useHostSession'
+import { useViewerSession } from '../hooks/useViewerSession'
+import {
+  apiJson,
+  inviteUrl,
+  normalizeRoomCode,
+  readSalaFromUrl,
+} from '../lib/clientRoom'
 
 type Mode = 'home' | 'host' | 'viewer'
+
+type Me = {
+  name: string
+  email: string
+  simulated: boolean
+  visibility: string
+}
 
 function BrandMark() {
   return (
@@ -43,9 +56,7 @@ function VideoSurface({
     if (!el) return
     el.srcObject = stream
     if (stream) {
-      void el.play().catch(() => {
-        /* autoplay may require user gesture for audio; muted hosts are fine */
-      })
+      void el.play().catch(() => undefined)
     }
   }, [stream])
 
@@ -71,11 +82,13 @@ function Home({
   onJoin,
   busy,
   error,
+  me,
 }: {
   onHost: () => void
   onJoin: (code: string) => void
   busy: boolean
   error: string | null
+  me: Me | null
 }) {
   const [code, setCode] = useState('')
 
@@ -90,21 +103,31 @@ function Home({
     <section className="hero">
       <div className="hero-copy">
         <p className="brand-hero">Lume</p>
-        <h2>Sua tela, ao vivo — como numa chamada.</h2>
+        <h2>Sua tela, ao vivo — só para quem tem acesso.</h2>
         <p>
-          Crie uma sala, compartilhe o código e transmita a tela para quem estiver
-          assistindo. Sem instalação.
+          Crie uma sala autenticada, compartilhe o código com o time e transmita a
+          tela. Sem instalação.
         </p>
         <div className="cta-row">
           <button className="btn btn-primary" type="button" onClick={onHost} disabled={busy}>
             {busy ? 'Abrindo sala…' : 'Compartilhar minha tela'}
           </button>
         </div>
+        {me && (
+          <p className="viewer-chip">
+            {me.simulated
+              ? `Pré-visualização local (identidade simulada: ${me.name})`
+              : `Conectado como ${me.name}`}
+          </p>
+        )}
       </div>
 
       <aside className="hero-panel" aria-label="Entrar em uma sala">
         <h3>Entrar com código</h3>
-        <p className="hint">Peça o código de 6 letras a quem está transmitindo.</p>
+        <p className="hint">
+          Exige login no Cursor. Só quem pode abrir este app recebe o endereço da
+          transmissão.
+        </p>
         <form className="join-form" onSubmit={submit}>
           <label>
             Código da sala
@@ -261,14 +284,21 @@ function ViewerRoom({
   )
 }
 
-export default function App() {
+export default function LumeApp() {
   const [mode, setMode] = useState<Mode>('home')
   const [homeError, setHomeError] = useState<string | null>(null)
+  const [me, setMe] = useState<Me | null>(null)
   const [pending, startTransition] = useTransition()
   const autoJoined = useRef(false)
 
   const host = useHostSession()
   const viewer = useViewerSession()
+
+  useEffect(() => {
+    void apiJson<Me>('/api/me').then((result) => {
+      if (result.ok) setMe(result.data)
+    })
+  }, [])
 
   const goHome = () => {
     host.endSession()
@@ -285,8 +315,12 @@ export default function App() {
     try {
       await host.start()
       startTransition(() => setMode('host'))
-    } catch {
-      setHomeError('Não foi possível criar a sala agora. Tente de novo.')
+    } catch (err) {
+      setHomeError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível criar a sala agora. Tente de novo.',
+      )
     }
   }
 
@@ -298,8 +332,12 @@ export default function App() {
       url.searchParams.set('sala', code)
       window.history.replaceState({}, '', url)
       startTransition(() => setMode('viewer'))
-    } catch {
-      setHomeError('Sala não encontrada ou indisponível. Confira o código.')
+    } catch (err) {
+      setHomeError(
+        err instanceof Error
+          ? err.message
+          : 'Sala não encontrada ou indisponível. Confira o código.',
+      )
     }
   }
 
@@ -322,12 +360,18 @@ export default function App() {
       <header className="topbar">
         <BrandMark />
         <div className="topbar-meta">
-          {mode === 'home' ? 'Compartilhamento de tela' : 'Sessão ativa'}
+          {mode === 'home' ? 'Compartilhamento autenticado' : 'Sessão ativa'}
         </div>
       </header>
 
       {mode === 'home' && (
-        <Home onHost={startHost} onJoin={joinRoom} busy={busy} error={homeError} />
+        <Home
+          onHost={startHost}
+          onJoin={joinRoom}
+          busy={busy}
+          error={homeError}
+          me={me}
+        />
       )}
 
       {mode === 'host' && host.roomCode && (
@@ -355,8 +399,10 @@ export default function App() {
 
       {mode === 'home' && (
         <p className="footer-note">
-          Funciona melhor no Chrome, Edge ou Firefox. A transmissão usa conexão
-          direta entre os navegadores.
+          Publique como <strong>privado</strong> ou <strong>equipe</strong>. A
+          sinalização usa o PeerServer público do PeerJS; o áudio/vídeo vai
+          peer-to-peer com servidores STUN do Google. Só quem está autenticado no
+          app recebe o identificador da sala e um token de chamada.
         </p>
       )}
     </div>

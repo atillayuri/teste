@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Peer, { type MediaConnection } from 'peerjs'
-import { peerIdFromCode } from '../lib/room'
+import { apiJson } from '../lib/clientRoom'
 import { peerOptions } from '../lib/peerConfig'
 
 export type ViewerStatus =
@@ -29,6 +29,7 @@ export function useViewerSession(): ViewerSession {
   const callRef = useRef<MediaConnection | null>(null)
   const disposedRef = useRef(false)
   const retryTimerRef = useRef<number | null>(null)
+  const sessionRef = useRef<{ peerId: string; callToken: string } | null>(null)
 
   const clearRetry = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -43,6 +44,7 @@ export function useViewerSession(): ViewerSession {
     callRef.current = null
     peerRef.current?.destroy()
     peerRef.current = null
+    sessionRef.current = null
     setRemoteStream(null)
   }, [clearRetry])
 
@@ -54,54 +56,59 @@ export function useViewerSession(): ViewerSession {
     setStatus('idle')
   }, [cleanup])
 
-  const placeCall = useCallback((peer: Peer, hostId: string) => {
-    callRef.current?.close()
+  const placeCall = useCallback(
+    (peer: Peer, hostPeerId: string, callToken: string) => {
+      callRef.current?.close()
 
-    const call = peer.call(hostId, new MediaStream())
-    callRef.current = call
-
-    call.on('stream', (stream) => {
-      if (disposedRef.current) return
-      const hasVideo = stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
-      setRemoteStream(stream)
-      setStatus(hasVideo ? 'watching' : 'waiting')
-
-      const refresh = () => {
-        const live = stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
-        setStatus(live ? 'watching' : 'waiting')
-      }
-      stream.getVideoTracks().forEach((track) => {
-        track.addEventListener('ended', refresh)
-        track.addEventListener('mute', () => setStatus('waiting'))
-        track.addEventListener('unmute', refresh)
+      const call = peer.call(hostPeerId, new MediaStream(), {
+        metadata: { callToken },
       })
-    })
+      callRef.current = call
 
-    call.on('close', () => {
-      if (disposedRef.current) return
-      setRemoteStream(null)
-      setStatus('waiting')
-      // Host may have refreshed share — retry shortly
-      clearRetry()
-      retryTimerRef.current = window.setTimeout(() => {
-        if (!disposedRef.current && peerRef.current && !peerRef.current.destroyed) {
-          placeCall(peerRef.current, hostId)
-        }
-      }, 1500)
-    })
+      call.on('stream', (stream) => {
+        if (disposedRef.current) return
+        const hasVideo = stream
+          .getVideoTracks()
+          .some((t) => t.readyState === 'live' && t.enabled)
+        setRemoteStream(stream)
+        setStatus(hasVideo ? 'watching' : 'waiting')
 
-    call.on('error', () => {
-      if (disposedRef.current) return
-      setError('A conexão com a sala caiu. Tentando de novo…')
-      clearRetry()
-      retryTimerRef.current = window.setTimeout(() => {
-        if (!disposedRef.current && peerRef.current && !peerRef.current.destroyed) {
-          setError(null)
-          placeCall(peerRef.current, hostId)
+        const refresh = () => {
+          const live = stream
+            .getVideoTracks()
+            .some((t) => t.readyState === 'live' && t.enabled)
+          setStatus(live ? 'watching' : 'waiting')
         }
-      }, 2000)
-    })
-  }, [clearRetry])
+        stream.getVideoTracks().forEach((track) => {
+          track.addEventListener('ended', refresh)
+          track.addEventListener('mute', () => setStatus('waiting'))
+          track.addEventListener('unmute', refresh)
+        })
+      })
+
+      call.on('close', () => {
+        if (disposedRef.current) return
+        setRemoteStream(null)
+        setStatus('waiting')
+        clearRetry()
+        retryTimerRef.current = window.setTimeout(() => {
+          if (!disposedRef.current && peerRef.current && sessionRef.current) {
+            placeCall(
+              peerRef.current,
+              sessionRef.current.peerId,
+              sessionRef.current.callToken,
+            )
+          }
+        }, 2000)
+      })
+
+      call.on('error', () => {
+        if (disposedRef.current) return
+        setError('A conexão com a sala caiu. Tentando de novo…')
+      })
+    },
+    [clearRetry],
+  )
 
   const join = useCallback(
     async (code: string) => {
@@ -111,7 +118,33 @@ export function useViewerSession(): ViewerSession {
       setRoomCode(code)
       cleanup()
 
-      const hostId = peerIdFromCode(code)
+      const joined = await apiJson<{
+        code: string
+        peerId: string
+        callToken: string
+      }>('/api/rooms/join', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      })
+
+      if (!joined.ok) {
+        const message =
+          joined.status === 401
+            ? 'Faça login no Cursor para entrar na sala.'
+            : joined.status === 403
+              ? 'Somente pessoas com acesso ao app podem assistir.'
+              : joined.error === 'room_not_found'
+                ? 'Sala não encontrada. Confira o código.'
+                : 'Não foi possível entrar na sala.'
+        setError(message)
+        setStatus('error')
+        throw new Error(message)
+      }
+
+      sessionRef.current = {
+        peerId: joined.data.peerId,
+        callToken: joined.data.callToken,
+      }
 
       await new Promise<void>((resolve, reject) => {
         const peer = new Peer(peerOptions)
@@ -123,23 +156,16 @@ export function useViewerSession(): ViewerSession {
             return
           }
           setStatus('waiting')
-          placeCall(peer, hostId)
+          placeCall(peer, joined.data.peerId, joined.data.callToken)
           resolve()
         })
 
-        peer.on('error', (err) => {
+        peer.on('error', () => {
           if (disposedRef.current) return
-          if (err.type === 'peer-unavailable') {
-            setError('Sala não encontrada. Confira o código com quem está compartilhando.')
-            setStatus('error')
-            cleanup()
-            reject(err)
-            return
-          }
-          setError('Não foi possível entrar na sala. Tente novamente.')
+          setError('Não foi possível conectar à transmissão.')
           setStatus('error')
           cleanup()
-          reject(err)
+          reject(new Error('peer_error'))
         })
       })
     },

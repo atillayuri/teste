@@ -1,27 +1,26 @@
 {
   "name": "lume",
   "private": true,
-  "version": "0.0.0",
-  "type": "module",
+  "version": "0.1.0",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
-    "lint": "oxlint",
-    "preview": "vite preview"
+    "dev": "next dev -H 127.0.0.1 -p 3000",
+    "build": "next build && node scripts/migrate.mjs",
+    "start": "next start -H 127.0.0.1 -p 3000",
+    "migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.2",
+    "next": "^15.5.29",
     "peerjs": "^1.5.5",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@types/peerjs": "^0.0.30",
-    "@types/react": "^19.3.0",
+    "@types/node": "^22.19.1",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "oxlint": "^1.94.0",
-    "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "typescript": "^5.9.3"
   }
 }

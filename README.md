@@ -1,13 +1,16 @@
 # Lume
 
-Compartilhamento de tela ao vivo no navegador — crie uma sala, envie o código e transmita como numa chamada.
+Compartilhamento de tela autenticado no navegador — crie uma sala, envie o código e transmita como numa chamada.
 
-## Como usar
+## Acesso
 
-1. Abra o app e clique em **Compartilhar minha tela**.
-2. Copie o código (ou o link) e envie para quem for assistir.
-3. Clique em **Iniciar compartilhamento** e escolha a janela ou o monitor.
-4. Quem receber o código entra em **Assistir transmissão**.
+Publique o app como **privado** ou **equipe**. Criar ou entrar em salas exige login do Cursor. O código curto sozinho não basta: o servidor só entrega o identificador WebRTC e um token de chamada a quem está autenticado.
+
+## Terceiros
+
+- **PeerJS PeerServer (público):** sinalização WebRTC (troca de oferta/resposta).
+- **STUN do Google:** ajuda os navegadores a atravessar NAT.
+- O áudio/vídeo da tela trafega peer-to-peer entre os participantes.
 
 ## Desenvolvimento
 
@@ -16,8 +19,8 @@ npm install
 npm run dev
 ```
 
+No ambiente local a identidade é **simulada** (`cursor/identity.dev.ts`).
+
 ```bash
 npm run build
 ```
-
-A sinalização WebRTC usa o PeerServer público do PeerJS; o vídeo/áudio vai peer-to-peer entre os navegadores.

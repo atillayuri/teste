@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Peer, { type MediaConnection } from 'peerjs'
-import { peerIdFromCode, createRoomCode } from '../lib/room'
+import { apiJson } from '../lib/clientRoom'
 import { peerOptions } from '../lib/peerConfig'
 
 export type HostStatus =
@@ -22,6 +22,8 @@ type HostSession = {
   endSession: () => void
 }
 
+type CallMeta = { callToken?: string }
+
 export function useHostSession(): HostSession {
   const [status, setStatus] = useState<HostStatus>('idle')
   const [roomCode, setRoomCode] = useState<string | null>(null)
@@ -32,42 +34,12 @@ export function useHostSession(): HostSession {
   const peerRef = useRef<Peer | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const callsRef = useRef<Map<string, MediaConnection>>(new Map())
+  const roomCodeRef = useRef<string | null>(null)
   const disposedRef = useRef(false)
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(callsRef.current.size)
   }, [])
-
-  const attachStreamToCall = useCallback((call: MediaConnection, stream: MediaStream) => {
-    // Re-answer is not supported; replace tracks if already open by closing and relying on viewer reconnect.
-    // For first answer, PeerJS answers with the stream.
-    if (!call.open) {
-      call.answer(stream)
-    }
-  }, [])
-
-  const broadcastStream = useCallback(
-    (stream: MediaStream) => {
-      for (const call of callsRef.current.values()) {
-        // If already answered, replace sender tracks
-        const senders = call.peerConnection?.getSenders?.() ?? []
-        const videoTrack = stream.getVideoTracks()[0]
-        const audioTrack = stream.getAudioTracks()[0]
-        for (const sender of senders) {
-          if (sender.track?.kind === 'video' && videoTrack) {
-            void sender.replaceTrack(videoTrack)
-          }
-          if (sender.track?.kind === 'audio' && audioTrack) {
-            void sender.replaceTrack(audioTrack)
-          }
-        }
-        if (senders.length === 0) {
-          attachStreamToCall(call, stream)
-        }
-      }
-    },
-    [attachStreamToCall],
-  )
 
   const cleanupStream = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -87,8 +59,16 @@ export function useHostSession(): HostSession {
 
   const endSession = useCallback(() => {
     disposedRef.current = true
+    const code = roomCodeRef.current
+    if (code) {
+      void apiJson('/api/rooms', {
+        method: 'DELETE',
+        body: JSON.stringify({ code }),
+      })
+    }
     cleanupStream()
     cleanupPeer()
+    roomCodeRef.current = null
     setRoomCode(null)
     setError(null)
     setStatus('idle')
@@ -96,7 +76,6 @@ export function useHostSession(): HostSession {
 
   const stopSharing = useCallback(() => {
     cleanupStream()
-    // Keep peer alive so viewers stay in room; send empty answer tracks by stopping
     setStatus('ready')
   }, [cleanupStream])
 
@@ -121,39 +100,19 @@ export function useHostSession(): HostSession {
       setLocalStream(stream)
       setStatus('sharing')
 
-      // Answer pending/new calls and refresh existing
       for (const call of callsRef.current.values()) {
-        if (!call.open) {
-          call.answer(stream)
-        } else {
-          const senders = call.peerConnection?.getSenders?.() ?? []
-          const videoTrack = stream.getVideoTracks()[0]
-          const audioTrack = stream.getAudioTracks()[0]
-          let hasVideoSender = false
-          let hasAudioSender = false
-          for (const sender of senders) {
-            if (sender.track?.kind === 'video' || sender.track === null) {
-              // try replace
-            }
-            if (sender.track?.kind === 'video') {
-              hasVideoSender = true
-              if (videoTrack) void sender.replaceTrack(videoTrack)
-            }
-            if (sender.track?.kind === 'audio') {
-              hasAudioSender = true
-              if (audioTrack) void sender.replaceTrack(audioTrack)
-            }
+        const senders = call.peerConnection?.getSenders?.() ?? []
+        const videoTrack = stream.getVideoTracks()[0]
+        const audioTrack = stream.getAudioTracks()[0]
+        for (const sender of senders) {
+          if (sender.track?.kind === 'video' && videoTrack) {
+            void sender.replaceTrack(videoTrack)
           }
-          if (!hasVideoSender && videoTrack) {
-            void call.peerConnection?.addTrack?.(videoTrack, stream)
-          }
-          if (!hasAudioSender && audioTrack) {
-            void call.peerConnection?.addTrack?.(audioTrack, stream)
+          if (sender.track?.kind === 'audio' && audioTrack) {
+            void sender.replaceTrack(audioTrack)
           }
         }
       }
-
-      broadcastStream(stream)
     } catch (err) {
       const message =
         err instanceof DOMException && err.name === 'NotAllowedError'
@@ -161,74 +120,99 @@ export function useHostSession(): HostSession {
           : 'Não foi possível capturar a tela neste navegador.'
       setError(message)
     }
-  }, [broadcastStream, cleanupStream])
+  }, [cleanupStream])
 
   const start = useCallback(async () => {
     disposedRef.current = false
     setError(null)
     setStatus('connecting')
 
-    const code = createRoomCode()
-    const peerId = peerIdFromCode(code)
+    const created = await apiJson<{ code: string; peerId: string }>('/api/rooms', {
+      method: 'POST',
+      body: '{}',
+    })
+
+    if (!created.ok) {
+      const message =
+        created.status === 401
+          ? 'Faça login no Cursor para criar uma sala.'
+          : created.status === 403
+            ? 'Este app precisa ser publicado como privado ou equipe.'
+            : 'Não foi possível criar a sala.'
+      setError(message)
+      setStatus('error')
+      throw new Error(message)
+    }
+
+    const { code, peerId } = created.data
+    roomCodeRef.current = code
+    setRoomCode(code)
 
     await new Promise<void>((resolve, reject) => {
       const peer = new Peer(peerId, peerOptions)
       peerRef.current = peer
-
-      const fail = (message: string) => {
-        if (disposedRef.current) return
-        setError(message)
-        setStatus('error')
-        cleanupPeer()
-        reject(new Error(message))
-      }
 
       peer.on('open', () => {
         if (disposedRef.current) {
           peer.destroy()
           return
         }
-        setRoomCode(code)
         setStatus('ready')
         resolve()
       })
 
       peer.on('call', (call) => {
-        if (disposedRef.current) {
-          call.close()
-          return
-        }
+        void (async () => {
+          if (disposedRef.current) {
+            call.close()
+            return
+          }
 
-        const existing = callsRef.current.get(call.peer)
-        existing?.close()
-        callsRef.current.set(call.peer, call)
-        syncViewerCount()
+          const meta = (call.metadata ?? {}) as CallMeta
+          const callToken = typeof meta.callToken === 'string' ? meta.callToken : ''
+          const room = roomCodeRef.current
 
-        const stream = streamRef.current
-        if (stream) {
+          if (!room || !callToken) {
+            call.close()
+            return
+          }
+
+          const verified = await apiJson('/api/rooms/verify-call', {
+            method: 'POST',
+            body: JSON.stringify({ code: room, callToken }),
+          })
+
+          if (!verified.ok) {
+            call.close()
+            return
+          }
+
+          const existing = callsRef.current.get(call.peer)
+          existing?.close()
+          callsRef.current.set(call.peer, call)
+          syncViewerCount()
+
+          const stream = streamRef.current ?? new MediaStream()
           call.answer(stream)
-        } else {
-          // Answer with empty stream so the call stays open; viewer waits for share
-          call.answer(new MediaStream())
-        }
 
-        call.on('close', () => {
-          callsRef.current.delete(call.peer)
-          syncViewerCount()
-        })
+          call.on('close', () => {
+            callsRef.current.delete(call.peer)
+            syncViewerCount()
+          })
 
-        call.on('error', () => {
-          callsRef.current.delete(call.peer)
-          syncViewerCount()
-        })
+          call.on('error', () => {
+            callsRef.current.delete(call.peer)
+            syncViewerCount()
+          })
+        })()
       })
 
-      peer.on('error', (err) => {
-        if (err.type === 'unavailable-id') {
-          fail('Código de sala indisponível. Recarregue e tente outra vez.')
-          return
-        }
-        fail('Falha ao abrir a sala. Verifique a conexão e tente novamente.')
+      peer.on('error', () => {
+        if (disposedRef.current) return
+        setError('Falha ao abrir a sala. Verifique a conexão e tente novamente.')
+        setStatus('error')
+        cleanupPeer()
+        reject(new Error('peer_error'))
       })
 
       peer.on('disconnected', () => {
