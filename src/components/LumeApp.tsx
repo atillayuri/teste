@@ -487,7 +487,7 @@ function HostRoom({
 
   const emptyHint = support.preferCamera
     ? 'Neste iPhone, toque em Usar câmera para transmitir agora. A tela do sistema só funciona no Safari.'
-    : 'No computador: inicie o compartilhamento, escolha a janela/tela e marque “Compartilhar áudio” no Chrome se quiser som.'
+    : 'No computador: compartilhe a aba do app (não a tela inteira) e marque “Compartilhar áudio da aba” — assim não vai o som do PC todo.'
 
   return (
     <section className="stage">
@@ -531,8 +531,8 @@ function HostRoom({
         hasStreamAudio={sharing ? hasLocalAudio : undefined}
         audioHint={
           sharing && !hasLocalAudio
-            ? 'Sem áudio capturado. Pare e inicie de novo marcando “Compartilhar áudio” no Chrome.'
-            : 'Monitorar o áudio aqui pode gerar eco se o som do sistema estiver ligado.'
+            ? 'Sem áudio. Pare e compartilhe de novo a aba do app com “Compartilhar áudio da aba” marcado.'
+            : 'Só o áudio da aba/app entra na live (não o som do PC inteiro).'
         }
         onVolumeChange={media.onVolumeChange}
         onToggleMute={media.onToggleMute}
@@ -580,7 +580,7 @@ function HostRoom({
       {!support.preferCamera && support.canShareScreen && !sharing && !error && (
         <div className="info-banner">
           Para o som da live chegar nos espectadores, no Chrome marque a opção
-          “Compartilhar áudio do sistema/aba” na janela de permissão.
+          “Compartilhar áudio da aba” (evita o som do PC inteiro).
         </div>
       )}
       {error && <div className="error-banner">{error}</div>}
@@ -637,7 +637,7 @@ function ViewerRoom({
         muted={media.muted}
         disabled={!watching && !remoteStream}
         hasStreamAudio={watching ? hasRemoteAudio : undefined}
-        audioHint="Sem áudio nesta live (o anfitrião precisa marcar “Compartilhar áudio” no Chrome)."
+        audioHint="Sem áudio nesta live (o anfitrião precisa compartilhar a aba com áudio da aba)."
         onVolumeChange={media.onVolumeChange}
         onToggleMute={media.onToggleMute}
       />

@@ -202,7 +202,8 @@ export async function captureDisplayStream(): Promise<MediaStream> {
 
   const { width, height } = nativeDisplaySize()
 
-  // Prefer audio first so the live includes system/tab sound when the browser allows it.
+  // Prefer tab/app audio only — never whole-PC "system audio".
+  // Chromium: systemAudio:'exclude' hides the system-audio checkbox; tab audio still works.
   const attempts: DisplayMediaStreamOptions[] = [
     {
       video: {
@@ -215,10 +216,11 @@ export async function captureDisplayStream(): Promise<MediaStream> {
         noiseSuppression: false,
         autoGainControl: false,
       },
-      // Chromium extras (ignored by browsers that don't support them).
       ...({
-        systemAudio: 'include',
+        systemAudio: 'exclude',
         preferCurrentTab: false,
+        surfaceSwitching: 'include',
+        selfBrowserSurface: 'include',
       } as object),
     } as DisplayMediaStreamOptions,
     {
@@ -228,8 +230,9 @@ export async function captureDisplayStream(): Promise<MediaStream> {
         frameRate: { ideal: 30 },
       },
       audio: true,
-    },
-    { video: true, audio: true },
+      ...({ systemAudio: 'exclude' } as object),
+    } as DisplayMediaStreamOptions,
+    { video: true, audio: true, ...({ systemAudio: 'exclude' } as object) },
     {
       video: {
         width: { ideal: width },
