@@ -11,7 +11,7 @@ import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
 const getPeerOptions = () => peerOptions()
-const HEARTBEAT_MS = 15_000
+const HEARTBEAT_MS = 12_000
 
 export type HostStatus =
   | 'idle'
@@ -50,10 +50,11 @@ export function useHostSession(): HostSession {
   const roomCodeRef = useRef<string | null>(null)
   const hostTokenRef = useRef<string | null>(null)
   const disposedRef = useRef(false)
+  const destroyingRef = useRef(false)
   const heartbeatTimerRef = useRef<number | null>(null)
   const rebuildTimerRef = useRef<number | null>(null)
   const peerIdRef = useRef<string | null>(null)
-  const rebuildPeerRef = useRef<() => void>(() => undefined)
+  const openPeerRef = useRef<() => Promise<string>>(async () => '')
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(viewersRef.current.size)
@@ -81,11 +82,12 @@ export function useHostSession(): HostSession {
     const code = roomCodeRef.current
     const hostToken = hostTokenRef.current
     const peerId = peerIdRef.current
-    if (!code || !hostToken || !peerId || disposedRef.current) return
-    await apiJson('/api/rooms/heartbeat', {
+    if (!code || !hostToken || !peerId || disposedRef.current) return false
+    const result = await apiJson('/api/rooms/heartbeat', {
       method: 'POST',
       body: JSON.stringify({ code, hostToken, peerId }),
     })
+    return result.ok
   }, [])
 
   const startHeartbeat = useCallback(() => {
@@ -143,19 +145,26 @@ export function useHostSession(): HostSession {
     syncViewerCount()
   }, [syncViewerCount])
 
-  const cleanupPeer = useCallback(() => {
+  const destroyPeer = useCallback(() => {
+    destroyingRef.current = true
     clearHeartbeat()
+    cleanupPeerConnections()
+    const peer = peerRef.current
+    peerRef.current = null
+    peerIdRef.current = null
+    peer?.destroy()
+    destroyingRef.current = false
+  }, [cleanupPeerConnections, clearHeartbeat])
+
+  const cleanupPeer = useCallback(() => {
     if (rebuildTimerRef.current !== null) {
       window.clearTimeout(rebuildTimerRef.current)
       rebuildTimerRef.current = null
     }
-    cleanupPeerConnections()
-    peerRef.current?.destroy()
-    peerRef.current = null
-    peerIdRef.current = null
+    destroyPeer()
     placeholderRef.current?.getTracks().forEach((track) => track.stop())
     placeholderRef.current = null
-  }, [cleanupPeerConnections, clearHeartbeat])
+  }, [destroyPeer])
 
   const acceptViewer = useCallback(
     async (conn: DataConnection, callToken: string) => {
@@ -185,18 +194,37 @@ export function useHostSession(): HostSession {
     [pushMediaToViewer, syncViewerCount],
   )
 
+  const scheduleRebuild = useCallback(() => {
+    if (disposedRef.current || destroyingRef.current) return
+    if (rebuildTimerRef.current !== null) return
+    if (!roomCodeRef.current || !hostTokenRef.current) return
+    rebuildTimerRef.current = window.setTimeout(() => {
+      rebuildTimerRef.current = null
+      if (disposedRef.current || !roomCodeRef.current) return
+      void openPeerRef
+        .current()
+        .then(() => {
+          if (disposedRef.current) return
+          // Re-push media to any viewers that reconnect after signaling rebuild.
+          for (const viewerId of viewersRef.current.keys()) {
+            pushMediaToViewer(viewerId)
+          }
+        })
+        .catch(() => {
+          if (!disposedRef.current) scheduleRebuild()
+        })
+    }, 1200)
+  }, [pushMediaToViewer])
+
   const openPeer = useCallback((): Promise<string> => {
     return new Promise((resolve, reject) => {
-      cleanupPeerConnections()
-      peerRef.current?.destroy()
-      peerRef.current = null
-      peerIdRef.current = null
+      destroyPeer()
 
       const peer = new Peer(getPeerOptions())
       peerRef.current = peer
 
       peer.on('connection', (conn) => {
-        conn.on('data', (raw) => {
+        const handlePayload = (raw: unknown) => {
           const data = raw as JoinPayload
           if (data?.type === 'join' && typeof data.callToken === 'string') {
             void acceptViewer(conn, data.callToken)
@@ -207,7 +235,9 @@ export function useHostSession(): HostSession {
           ) {
             pushMediaToViewer(conn.peer)
           }
-        })
+        }
+
+        conn.on('data', handlePayload)
 
         conn.on('close', () => {
           viewersRef.current.delete(conn.peer)
@@ -276,14 +306,21 @@ export function useHostSession(): HostSession {
           return
         }
         peerIdRef.current = id
-        startHeartbeat()
-        void sendHeartbeat().finally(() => resolve(id))
+        // Publish id only after broker registration — prevents peer-id squatting.
+        void sendHeartbeat().then((ok) => {
+          if (!ok && !disposedRef.current) {
+            reject(new Error('heartbeat_failed'))
+            return
+          }
+          startHeartbeat()
+          resolve(id)
+        })
       }
 
       const onError = () => {
         peer.off('open', onOpen)
         peer.off('error', onError)
-        if (disposedRef.current) return
+        if (disposedRef.current || destroyingRef.current) return
         reject(new Error('peer_error'))
       }
 
@@ -291,50 +328,46 @@ export function useHostSession(): HostSession {
       peer.on('error', onError)
 
       peer.on('disconnected', () => {
-        if (disposedRef.current || peerRef.current !== peer || peer.destroyed) {
+        if (
+          disposedRef.current ||
+          destroyingRef.current ||
+          peerRef.current !== peer ||
+          peer.destroyed
+        ) {
           return
         }
         try {
           peer.reconnect()
         } catch {
-          rebuildPeerRef.current()
+          scheduleRebuild()
         }
       })
 
       peer.on('close', () => {
-        if (!disposedRef.current && peerRef.current === peer) {
-          rebuildPeerRef.current()
+        if (
+          disposedRef.current ||
+          destroyingRef.current ||
+          peerRef.current !== peer
+        ) {
+          return
         }
+        scheduleRebuild()
       })
     })
   }, [
     acceptViewer,
     attachCallHandlers,
-    cleanupPeerConnections,
+    destroyPeer,
     outboundStream,
     pushMediaToViewer,
+    scheduleRebuild,
     sendHeartbeat,
     startHeartbeat,
     syncViewerCount,
   ])
 
   useEffect(() => {
-    rebuildPeerRef.current = () => {
-      if (disposedRef.current || rebuildTimerRef.current !== null) return
-      if (!roomCodeRef.current || !hostTokenRef.current) return
-      rebuildTimerRef.current = window.setTimeout(() => {
-        rebuildTimerRef.current = null
-        if (disposedRef.current || !roomCodeRef.current) return
-        void openPeer()
-          .then(() => {
-            if (disposedRef.current) return
-            setStatus((prev) => (prev === 'idle' || prev === 'error' ? prev : prev))
-          })
-          .catch(() => {
-            if (!disposedRef.current) rebuildPeerRef.current()
-          })
-      }, 1500)
-    }
+    openPeerRef.current = openPeer
   }, [openPeer])
 
   const endSession = useCallback(() => {
@@ -479,14 +512,14 @@ export function useHostSession(): HostSession {
       if (disposedRef.current || !roomCodeRef.current) return
       const peer = peerRef.current
       if (!peer || peer.destroyed) {
-        rebuildPeerRef.current()
+        scheduleRebuild()
         return
       }
       if (peer.disconnected) {
         try {
           peer.reconnect()
         } catch {
-          rebuildPeerRef.current()
+          scheduleRebuild()
         }
       }
       void sendHeartbeat()
@@ -497,7 +530,7 @@ export function useHostSession(): HostSession {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
-  }, [sendHeartbeat])
+  }, [scheduleRebuild, sendHeartbeat])
 
   useEffect(() => {
     return () => {

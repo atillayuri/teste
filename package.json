@@ -3,20 +3,23 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "dev": "next dev -H 127.0.0.1 -p 3000",
+    "dev": "node server.mjs",
     "build": "next build && node scripts/migrate.mjs",
-    "start": "next start -H 127.0.0.1 -p 3000",
+    "start": "NODE_ENV=production node server.mjs",
     "migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.2",
+    "express": "^5.3.0",
     "next": "^15.5.29",
+    "peer": "^1.0.2",
     "peerjs": "^1.5.5",
     "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^22.19.1",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",

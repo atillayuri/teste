@@ -169,3 +169,17 @@ export async function endRoom(
   )
   return rows.length > 0
 }
+
+/** PeerServer disconnect: hide host until they reopen + heartbeat again. */
+export async function clearPresenceByPeerId(peerId: string): Promise<boolean> {
+  const rows = await sql<{ code: string }>(
+    `update rooms
+     set last_seen_at = null
+     where peer_id = $1
+       and expires_at > now()
+       and last_seen_at is not null
+     returning code`,
+    [peerId],
+  )
+  return rows.length > 0
+}
