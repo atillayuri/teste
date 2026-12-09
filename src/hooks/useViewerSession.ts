@@ -5,6 +5,7 @@ import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
 const getPeerOptions = () => peerOptions()
+const POLL_MS = 4_000
 
 export type ViewerStatus =
   | 'idle'
@@ -24,6 +25,12 @@ type ViewerSession = {
 
 function joinErrorMessage(_status: number, error: string): string {
   if (error === 'room_not_found') return 'Sala não encontrada. Confira o código.'
+  if (error === 'host_offline') {
+    return 'Anfitrião reconectando. Entrando de novo em instantes…'
+  }
+  if (error === 'rate_limited') {
+    return 'Muitas tentativas. Aguarde um pouco e tente de novo.'
+  }
   return 'Não foi possível entrar na sala.'
 }
 
@@ -32,7 +39,6 @@ function streamHasLiveVideo(stream: MediaStream | null): boolean {
   return stream.getVideoTracks().some((t) => {
     if (t.readyState !== 'live' || !t.enabled) return false
     const settings = t.getSettings?.() ?? {}
-    // Ignore tiny placeholder canvas tracks (16x16).
     if ((settings.width ?? 0) <= 32 && (settings.height ?? 0) <= 32) return false
     return true
   })
@@ -49,9 +55,14 @@ export function useViewerSession(): ViewerSession {
   const connRef = useRef<DataConnection | null>(null)
   const disposedRef = useRef(false)
   const retryTimerRef = useRef<number | null>(null)
+  const pollTimerRef = useRef<number | null>(null)
   const roomCodeRef = useRef<string | null>(null)
   const sessionRef = useRef<{ peerId: string; callToken: string } | null>(null)
   const localPlaceholderRef = useRef<MediaStream | null>(null)
+  const hasLiveVideoRef = useRef(false)
+  const connectToHostRef = useRef<
+    (peer: Peer, hostPeerId: string, callToken: string) => void
+  >(() => undefined)
 
   const clearRetry = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -60,8 +71,16 @@ export function useViewerSession(): ViewerSession {
     }
   }, [])
 
+  const clearPoll = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }, [])
+
   const cleanup = useCallback(() => {
     clearRetry()
+    clearPoll()
     callRef.current?.close()
     callRef.current = null
     connRef.current?.close()
@@ -69,10 +88,11 @@ export function useViewerSession(): ViewerSession {
     peerRef.current?.destroy()
     peerRef.current = null
     sessionRef.current = null
+    hasLiveVideoRef.current = false
     localPlaceholderRef.current?.getTracks().forEach((t) => t.stop())
     localPlaceholderRef.current = null
     setRemoteStream(null)
-  }, [clearRetry])
+  }, [clearPoll, clearRetry])
 
   const leave = useCallback(() => {
     disposedRef.current = true
@@ -85,10 +105,14 @@ export function useViewerSession(): ViewerSession {
 
   const applyRemoteStream = useCallback((stream: MediaStream) => {
     setRemoteStream(stream)
-    setStatus(streamHasLiveVideo(stream) ? 'watching' : 'waiting')
+    const live = streamHasLiveVideo(stream)
+    hasLiveVideoRef.current = live
+    setStatus(live ? 'watching' : 'waiting')
 
     const refresh = () => {
-      setStatus(streamHasLiveVideo(stream) ? 'watching' : 'waiting')
+      const next = streamHasLiveVideo(stream)
+      hasLiveVideoRef.current = next
+      setStatus(next ? 'watching' : 'waiting')
     }
 
     stream.addEventListener('addtrack', refresh)
@@ -108,7 +132,13 @@ export function useViewerSession(): ViewerSession {
       method: 'POST',
       body: JSON.stringify({ code }),
     })
-    if (!joined.ok) return null
+    if (!joined.ok) {
+      if (joined.error === 'host_offline') {
+        setError(joinErrorMessage(joined.status, joined.error))
+        setStatus('waiting')
+      }
+      return null
+    }
     sessionRef.current = {
       peerId: joined.data.peerId,
       callToken: joined.data.callToken,
@@ -131,9 +161,12 @@ export function useViewerSession(): ViewerSession {
       })
       connRef.current = conn
 
-      conn.on('open', () => {
+      const sendJoin = () => {
+        if (!conn.open) return
         conn.send({ type: 'join', callToken })
-      })
+      }
+      conn.on('open', sendJoin)
+      if (conn.open) sendJoin()
 
       conn.on('data', (raw) => {
         const data = raw as { type?: string }
@@ -142,7 +175,6 @@ export function useViewerSession(): ViewerSession {
           setStatus('error')
         }
         if (data?.type === 'join-accepted') {
-          // Ask host to push media again in case the first call was missed.
           clearRetry()
           retryTimerRef.current = window.setTimeout(() => {
             if (disposedRef.current || !connRef.current?.open) return
@@ -150,7 +182,6 @@ export function useViewerSession(): ViewerSession {
           }, 2500)
         }
         if (data?.type === 'share-started') {
-          // Host will re-call; keep waiting UI until media arrives.
           setStatus('waiting')
           if (conn.open) conn.send({ type: 'request-media' })
         }
@@ -162,10 +193,16 @@ export function useViewerSession(): ViewerSession {
         clearRetry()
         retryTimerRef.current = window.setTimeout(() => {
           void (async () => {
-            if (disposedRef.current || !peerRef.current || !roomCodeRef.current) return
+            if (disposedRef.current || !peerRef.current || !roomCodeRef.current) {
+              return
+            }
             const fresh = await refreshCallToken(roomCodeRef.current)
             if (!fresh || disposedRef.current || !peerRef.current) return
-            connectToHost(peerRef.current, fresh.peerId, fresh.callToken)
+            connectToHostRef.current(
+              peerRef.current,
+              fresh.peerId,
+              fresh.callToken,
+            )
           })()
         }, 2000)
       })
@@ -177,6 +214,47 @@ export function useViewerSession(): ViewerSession {
     },
     [clearRetry, refreshCallToken],
   )
+
+  useEffect(() => {
+    connectToHostRef.current = connectToHost
+  }, [connectToHost])
+
+  const startPolling = useCallback(() => {
+    clearPoll()
+    pollTimerRef.current = window.setInterval(() => {
+      void (async () => {
+        if (disposedRef.current || !roomCodeRef.current || !peerRef.current) return
+
+        const presence = await apiJson<{
+          code: string
+          peerId: string | null
+          hostOnline: boolean
+        }>('/api/rooms/presence', {
+          method: 'POST',
+          body: JSON.stringify({ code: roomCodeRef.current }),
+        })
+        if (!presence.ok || disposedRef.current || !peerRef.current) return
+
+        if (!presence.data.hostOnline || !presence.data.peerId) {
+          setError('Anfitrião reconectando. Entrando de novo em instantes…')
+          setStatus('waiting')
+          return
+        }
+
+        const current = sessionRef.current
+        const hostPeerId = presence.data.peerId
+        const peerChanged = !current || current.peerId !== hostPeerId
+        const needsReconnect =
+          peerChanged || (!hasLiveVideoRef.current && !connRef.current?.open)
+
+        if (!needsReconnect) return
+
+        const fresh = await refreshCallToken(roomCodeRef.current)
+        if (!fresh || disposedRef.current || !peerRef.current) return
+        connectToHostRef.current(peerRef.current, fresh.peerId, fresh.callToken)
+      })()
+    }, POLL_MS)
+  }, [clearPoll, refreshCallToken])
 
   const join = useCallback(
     async (code: string) => {
@@ -197,6 +275,17 @@ export function useViewerSession(): ViewerSession {
       })
 
       if (!joined.ok) {
+        if (joined.error === 'host_offline') {
+          setError(joinErrorMessage(joined.status, joined.error))
+          setStatus('waiting')
+          // Keep retrying until the host heartbeats again.
+          retryTimerRef.current = window.setTimeout(() => {
+            if (!disposedRef.current && roomCodeRef.current) {
+              void join(roomCodeRef.current)
+            }
+          }, 3000)
+          return
+        }
         const message = joinErrorMessage(joined.status, joined.error)
         setError(message)
         setStatus('error')
@@ -219,10 +308,10 @@ export function useViewerSession(): ViewerSession {
           }
           setStatus('waiting')
           connectToHost(peer, joined.data.peerId, joined.data.callToken)
+          startPolling()
           resolve()
         })
 
-        // Host-initiated media call (preferred path).
         peer.on('call', (call) => {
           callRef.current?.close()
           callRef.current = call
@@ -248,7 +337,11 @@ export function useViewerSession(): ViewerSession {
                 if (disposedRef.current || !roomCodeRef.current) return
                 const fresh = await refreshCallToken(roomCodeRef.current)
                 if (!fresh || disposedRef.current || !peerRef.current) return
-                connectToHost(peerRef.current, fresh.peerId, fresh.callToken)
+                connectToHostRef.current(
+                  peerRef.current,
+                  fresh.peerId,
+                  fresh.callToken,
+                )
               })()
             }, 2500)
             return
@@ -266,6 +359,7 @@ export function useViewerSession(): ViewerSession {
       clearRetry,
       connectToHost,
       refreshCallToken,
+      startPolling,
     ],
   )
 

@@ -23,25 +23,13 @@ const iceServers: RTCIceServer[] = [
   },
 ]
 
-/** Same-origin PeerServer (see server.mjs) — avoids flaky public 0.peerjs.com. */
+/** Public PeerJS cloud broker + ICE config. */
 export function peerOptions(): PeerJSOption {
-  if (typeof window === 'undefined') {
-    return { debug: 1, config: { iceServers } }
-  }
-
-  const port = window.location.port
-    ? Number(window.location.port)
-    : window.location.protocol === 'https:'
-      ? 443
-      : 80
+  const debug =
+    typeof process !== 'undefined' && process.env.NODE_ENV === 'production' ? 0 : 1
 
   return {
-    host: window.location.hostname,
-    port,
-    // Must match server.mjs ExpressPeerServer({ path: '/peerjs' }).
-    path: '/peerjs',
-    secure: window.location.protocol === 'https:',
-    debug: 1,
+    debug,
     config: { iceServers },
   }
 }

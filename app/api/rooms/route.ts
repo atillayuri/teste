@@ -1,10 +1,19 @@
 import { json } from '../../../src/lib/auth'
+import { clientKey, rateLimit } from '../../../src/lib/rateLimit'
 import { createRoom, endRoom } from '../../../src/lib/rooms'
 import { resolveStage } from '../../../src/lib/stage'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
+  const limited = rateLimit(clientKey(request, 'rooms-create'), 8, 10 * 60_000)
+  if (!limited.ok) {
+    return json(
+      { error: 'rate_limited', retryAfterSec: limited.retryAfterSec },
+      429,
+    )
+  }
+
   try {
     const room = await createRoom(resolveStage(request))
     return json({

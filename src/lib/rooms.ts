@@ -10,12 +10,16 @@ import {
   TOKEN_TTL_MS,
 } from './roomCodes'
 
+/** Host must heartbeat within this window to count as online for joiners. */
+export const HOST_ONLINE_MS = 90_000
+
 type RoomRow = {
   code: string
   host_sub: string
   peer_id: string
   stage: string
   expires_at: string | Date
+  last_seen_at: string | Date | null
 }
 
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
@@ -32,11 +36,12 @@ export async function createRoom(
 
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const code = createRoomCode()
+    // Placeholder until the host PeerJS peer opens and heartbeats the real id.
     const peerId = createPeerId()
     try {
       await sql(
-        `insert into rooms (code, host_sub, peer_id, expires_at, stage)
-         values ($1, $2, $3, $4, $5)`,
+        `insert into rooms (code, host_sub, peer_id, expires_at, stage, last_seen_at)
+         values ($1, $2, $3, $4, $5, null)`,
         [code, hostToken, peerId, expiresAt, stage],
       )
       return { code, peerId, hostToken }
@@ -53,12 +58,50 @@ export async function getActiveRoom(
   stage: IdentityStage,
 ): Promise<RoomRow | null> {
   const rows = await sql<RoomRow>(
-    `select code, host_sub, peer_id, stage, expires_at
+    `select code, host_sub, peer_id, stage, expires_at, last_seen_at
      from rooms
      where code = $1 and stage = $2 and expires_at > now()`,
     [code, stage],
   )
   return rows[0] ?? null
+}
+
+export function isHostOnline(room: RoomRow, now = Date.now()): boolean {
+  if (!room.last_seen_at) return false
+  const seen = new Date(room.last_seen_at).getTime()
+  if (Number.isNaN(seen)) return false
+  return now - seen <= HOST_ONLINE_MS
+}
+
+/** Host refreshes peer id + TTL so late joiners always get a live signaling id. */
+export async function heartbeatRoom(input: {
+  roomCode: string
+  hostToken: string
+  peerId: string
+  stage: IdentityStage
+}): Promise<{ peerId: string; expiresAt: string } | null> {
+  const peerId = input.peerId.trim()
+  if (!peerId || peerId.length > 128) return null
+
+  const expiresAt = new Date(Date.now() + ROOM_TTL_MS).toISOString()
+  const rows = await sql<{ peer_id: string; expires_at: string | Date }>(
+    `update rooms
+     set peer_id = $1,
+         last_seen_at = now(),
+         expires_at = $2
+     where code = $3
+       and host_sub = $4
+       and stage = $5
+       and expires_at > now()
+     returning peer_id, expires_at`,
+    [peerId, expiresAt, input.roomCode, input.hostToken, input.stage],
+  )
+  const row = rows[0]
+  if (!row) return null
+  return {
+    peerId: row.peer_id,
+    expiresAt: new Date(row.expires_at).toISOString(),
+  }
 }
 
 export async function issueCallToken(
@@ -85,7 +128,7 @@ export async function verifyCallToken(input: {
   stage: IdentityStage
 }): Promise<{ viewerSub: string } | null> {
   const rooms = await sql<RoomRow>(
-    `select code, host_sub, peer_id, stage, expires_at
+    `select code, host_sub, peer_id, stage, expires_at, last_seen_at
      from rooms
      where code = $1
        and host_sub = $2

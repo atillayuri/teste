@@ -11,6 +11,7 @@ import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
 const getPeerOptions = () => peerOptions()
+const HEARTBEAT_MS = 15_000
 
 export type HostStatus =
   | 'idle'
@@ -49,6 +50,10 @@ export function useHostSession(): HostSession {
   const roomCodeRef = useRef<string | null>(null)
   const hostTokenRef = useRef<string | null>(null)
   const disposedRef = useRef(false)
+  const heartbeatTimerRef = useRef<number | null>(null)
+  const rebuildTimerRef = useRef<number | null>(null)
+  const peerIdRef = useRef<string | null>(null)
+  const rebuildPeerRef = useRef<() => void>(() => undefined)
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(viewersRef.current.size)
@@ -65,31 +70,54 @@ export function useHostSession(): HostSession {
     return streamRef.current ?? ensurePlaceholder()
   }, [ensurePlaceholder])
 
-  const attachCallHandlers = useCallback(
-    (call: MediaConnection) => {
-      call.on('close', () => {
-        callsRef.current.delete(call.peer)
-      })
-      call.on('error', () => {
-        callsRef.current.delete(call.peer)
-      })
+  const clearHeartbeat = useCallback(() => {
+    if (heartbeatTimerRef.current !== null) {
+      window.clearInterval(heartbeatTimerRef.current)
+      heartbeatTimerRef.current = null
+    }
+  }, [])
 
-      const unlock = () => {
-        const senders = call.peerConnection?.getSenders?.() ?? []
-        for (const sender of senders) {
-          void unlockSenderNativeResolution(sender)
-        }
+  const sendHeartbeat = useCallback(async () => {
+    const code = roomCodeRef.current
+    const hostToken = hostTokenRef.current
+    const peerId = peerIdRef.current
+    if (!code || !hostToken || !peerId || disposedRef.current) return
+    await apiJson('/api/rooms/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ code, hostToken, peerId }),
+    })
+  }, [])
+
+  const startHeartbeat = useCallback(() => {
+    clearHeartbeat()
+    void sendHeartbeat()
+    heartbeatTimerRef.current = window.setInterval(() => {
+      void sendHeartbeat()
+    }, HEARTBEAT_MS)
+  }, [clearHeartbeat, sendHeartbeat])
+
+  const attachCallHandlers = useCallback((call: MediaConnection) => {
+    call.on('close', () => {
+      callsRef.current.delete(call.peer)
+    })
+    call.on('error', () => {
+      callsRef.current.delete(call.peer)
+    })
+
+    const unlock = () => {
+      const senders = call.peerConnection?.getSenders?.() ?? []
+      for (const sender of senders) {
+        void unlockSenderNativeResolution(sender)
       }
-      unlock()
-      call.peerConnection?.addEventListener?.('connectionstatechange', unlock)
-    },
-    [],
-  )
+    }
+    unlock()
+    call.peerConnection?.addEventListener?.('connectionstatechange', unlock)
+  }, [])
 
   const pushMediaToViewer = useCallback(
     (viewerPeerId: string) => {
       const peer = peerRef.current
-      if (!peer || peer.destroyed) return
+      if (!peer || peer.destroyed || !peer.open) return
 
       const existing = callsRef.current.get(viewerPeerId)
       existing?.close()
@@ -107,17 +135,207 @@ export function useHostSession(): HostSession {
     setLocalStream(null)
   }, [])
 
-  const cleanupPeer = useCallback(() => {
+  const cleanupPeerConnections = useCallback(() => {
     for (const call of callsRef.current.values()) call.close()
     callsRef.current.clear()
     for (const conn of viewersRef.current.values()) conn.close()
     viewersRef.current.clear()
     syncViewerCount()
-    placeholderRef.current?.getTracks().forEach((track) => track.stop())
-    placeholderRef.current = null
+  }, [syncViewerCount])
+
+  const cleanupPeer = useCallback(() => {
+    clearHeartbeat()
+    if (rebuildTimerRef.current !== null) {
+      window.clearTimeout(rebuildTimerRef.current)
+      rebuildTimerRef.current = null
+    }
+    cleanupPeerConnections()
     peerRef.current?.destroy()
     peerRef.current = null
-  }, [syncViewerCount])
+    peerIdRef.current = null
+    placeholderRef.current?.getTracks().forEach((track) => track.stop())
+    placeholderRef.current = null
+  }, [cleanupPeerConnections, clearHeartbeat])
+
+  const acceptViewer = useCallback(
+    async (conn: DataConnection, callToken: string) => {
+      const room = roomCodeRef.current
+      const hostToken = hostTokenRef.current
+      if (!room || !hostToken || !callToken) {
+        conn.close()
+        return
+      }
+
+      const verified = await apiJson('/api/rooms/verify-call', {
+        method: 'POST',
+        body: JSON.stringify({ code: room, callToken, hostToken }),
+      })
+
+      if (!verified.ok) {
+        conn.send({ type: 'join-rejected' })
+        conn.close()
+        return
+      }
+
+      viewersRef.current.set(conn.peer, conn)
+      syncViewerCount()
+      conn.send({ type: 'join-accepted' })
+      pushMediaToViewer(conn.peer)
+    },
+    [pushMediaToViewer, syncViewerCount],
+  )
+
+  const openPeer = useCallback((): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      cleanupPeerConnections()
+      peerRef.current?.destroy()
+      peerRef.current = null
+      peerIdRef.current = null
+
+      const peer = new Peer(getPeerOptions())
+      peerRef.current = peer
+
+      peer.on('connection', (conn) => {
+        conn.on('data', (raw) => {
+          const data = raw as JoinPayload
+          if (data?.type === 'join' && typeof data.callToken === 'string') {
+            void acceptViewer(conn, data.callToken)
+          }
+          if (
+            data?.type === 'request-media' &&
+            viewersRef.current.has(conn.peer)
+          ) {
+            pushMediaToViewer(conn.peer)
+          }
+        })
+
+        conn.on('close', () => {
+          viewersRef.current.delete(conn.peer)
+          const call = callsRef.current.get(conn.peer)
+          call?.close()
+          callsRef.current.delete(conn.peer)
+          syncViewerCount()
+        })
+
+        conn.on('error', () => {
+          viewersRef.current.delete(conn.peer)
+          syncViewerCount()
+        })
+      })
+
+      peer.on('call', (call) => {
+        void (async () => {
+          if (disposedRef.current) {
+            call.close()
+            return
+          }
+
+          if (!viewersRef.current.has(call.peer)) {
+            const token =
+              typeof (call.metadata as { callToken?: string } | undefined)
+                ?.callToken === 'string'
+                ? (call.metadata as { callToken: string }).callToken
+                : ''
+            if (!token || !roomCodeRef.current || !hostTokenRef.current) {
+              call.close()
+              return
+            }
+            const verified = await apiJson('/api/rooms/verify-call', {
+              method: 'POST',
+              body: JSON.stringify({
+                code: roomCodeRef.current,
+                callToken: token,
+                hostToken: hostTokenRef.current,
+              }),
+            })
+            if (!verified.ok) {
+              call.close()
+              return
+            }
+            viewersRef.current.set(call.peer, {
+              peer: call.peer,
+              open: true,
+              close: () => undefined,
+              send: () => undefined,
+            } as unknown as DataConnection)
+            syncViewerCount()
+          }
+
+          call.answer(outboundStream())
+          callsRef.current.set(call.peer, call)
+          attachCallHandlers(call)
+        })()
+      })
+
+      const onOpen = (id: string) => {
+        peer.off('open', onOpen)
+        peer.off('error', onError)
+        if (disposedRef.current) {
+          peer.destroy()
+          reject(new Error('disposed'))
+          return
+        }
+        peerIdRef.current = id
+        startHeartbeat()
+        void sendHeartbeat().finally(() => resolve(id))
+      }
+
+      const onError = () => {
+        peer.off('open', onOpen)
+        peer.off('error', onError)
+        if (disposedRef.current) return
+        reject(new Error('peer_error'))
+      }
+
+      peer.on('open', onOpen)
+      peer.on('error', onError)
+
+      peer.on('disconnected', () => {
+        if (disposedRef.current || peerRef.current !== peer || peer.destroyed) {
+          return
+        }
+        try {
+          peer.reconnect()
+        } catch {
+          rebuildPeerRef.current()
+        }
+      })
+
+      peer.on('close', () => {
+        if (!disposedRef.current && peerRef.current === peer) {
+          rebuildPeerRef.current()
+        }
+      })
+    })
+  }, [
+    acceptViewer,
+    attachCallHandlers,
+    cleanupPeerConnections,
+    outboundStream,
+    pushMediaToViewer,
+    sendHeartbeat,
+    startHeartbeat,
+    syncViewerCount,
+  ])
+
+  useEffect(() => {
+    rebuildPeerRef.current = () => {
+      if (disposedRef.current || rebuildTimerRef.current !== null) return
+      if (!roomCodeRef.current || !hostTokenRef.current) return
+      rebuildTimerRef.current = window.setTimeout(() => {
+        rebuildTimerRef.current = null
+        if (disposedRef.current || !roomCodeRef.current) return
+        void openPeer()
+          .then(() => {
+            if (disposedRef.current) return
+            setStatus((prev) => (prev === 'idle' || prev === 'error' ? prev : prev))
+          })
+          .catch(() => {
+            if (!disposedRef.current) rebuildPeerRef.current()
+          })
+      }, 1500)
+    }
+  }, [openPeer])
 
   const endSession = useCallback(() => {
     disposedRef.current = true
@@ -141,7 +359,6 @@ export function useHostSession(): HostSession {
   const stopSharing = useCallback(() => {
     cleanupStream()
     setStatus('ready')
-    // Keep viewers connected with placeholder until host shares again.
     for (const viewerId of viewersRef.current.keys()) {
       pushMediaToViewer(viewerId)
     }
@@ -163,7 +380,6 @@ export function useHostSession(): HostSession {
       setLocalStream(stream)
       setStatus('sharing')
 
-      // Re-call every viewer with the real screen/camera stream.
       for (const viewerId of viewersRef.current.keys()) {
         pushMediaToViewer(viewerId)
       }
@@ -214,34 +430,6 @@ export function useHostSession(): HostSession {
     }
   }, [publishStream])
 
-  const acceptViewer = useCallback(
-    async (conn: DataConnection, callToken: string) => {
-      const room = roomCodeRef.current
-      const hostToken = hostTokenRef.current
-      if (!room || !hostToken || !callToken) {
-        conn.close()
-        return
-      }
-
-      const verified = await apiJson('/api/rooms/verify-call', {
-        method: 'POST',
-        body: JSON.stringify({ code: room, callToken, hostToken }),
-      })
-
-      if (!verified.ok) {
-        conn.send({ type: 'join-rejected' })
-        conn.close()
-        return
-      }
-
-      viewersRef.current.set(conn.peer, conn)
-      syncViewerCount()
-      conn.send({ type: 'join-accepted' })
-      pushMediaToViewer(conn.peer)
-    },
-    [pushMediaToViewer, syncViewerCount],
-  )
-
   const start = useCallback(async () => {
     disposedRef.current = false
     setError(null)
@@ -258,132 +446,58 @@ export function useHostSession(): HostSession {
     })
 
     if (!created.ok) {
-      const message = 'Não foi possível criar a sala. Tente de novo.'
+      const message =
+        created.error === 'rate_limited'
+          ? 'Muitas salas criadas. Aguarde um pouco e tente de novo.'
+          : 'Não foi possível criar a sala. Tente de novo.'
       setError(message)
       setStatus('error')
       throw new Error(message)
     }
 
-    const { code, peerId, hostToken } = created.data
+    const { code, hostToken } = created.data
     roomCodeRef.current = code
     hostTokenRef.current = hostToken
     setRoomCode(code)
 
-    await new Promise<void>((resolve, reject) => {
-      const peer = new Peer(peerId, getPeerOptions())
-      peerRef.current = peer
+    try {
+      await openPeer()
+      if (disposedRef.current) return
+      setStatus('ready')
+    } catch {
+      if (disposedRef.current) return
+      setError('Falha ao abrir a sala. Verifique a conexão e tente novamente.')
+      setStatus('error')
+      cleanupPeer()
+      throw new Error('peer_error')
+    }
+  }, [cleanupPeer, ensurePlaceholder, openPeer])
 
-      peer.on('open', () => {
-        if (disposedRef.current) {
-          peer.destroy()
-          return
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'hidden') return
+      if (disposedRef.current || !roomCodeRef.current) return
+      const peer = peerRef.current
+      if (!peer || peer.destroyed) {
+        rebuildPeerRef.current()
+        return
+      }
+      if (peer.disconnected) {
+        try {
+          peer.reconnect()
+        } catch {
+          rebuildPeerRef.current()
         }
-        setStatus('ready')
-        resolve()
-      })
-
-      peer.on('connection', (conn) => {
-        conn.on('open', () => {
-          // Wait for join payload from viewer.
-        })
-
-        conn.on('data', (raw) => {
-          const data = raw as JoinPayload
-          if (data?.type === 'join' && typeof data.callToken === 'string') {
-            void acceptViewer(conn, data.callToken)
-          }
-          if (data?.type === 'request-media' && viewersRef.current.has(conn.peer)) {
-            pushMediaToViewer(conn.peer)
-          }
-        })
-
-        conn.on('close', () => {
-          viewersRef.current.delete(conn.peer)
-          const call = callsRef.current.get(conn.peer)
-          call?.close()
-          callsRef.current.delete(conn.peer)
-          syncViewerCount()
-        })
-
-        conn.on('error', () => {
-          viewersRef.current.delete(conn.peer)
-          syncViewerCount()
-        })
-      })
-
-      // Fallback if a viewer dials media before/without data-channel join.
-      peer.on('call', (call) => {
-        void (async () => {
-          if (disposedRef.current) {
-            call.close()
-            return
-          }
-
-          if (!viewersRef.current.has(call.peer)) {
-            const token =
-              typeof (call.metadata as { callToken?: string } | undefined)?.callToken ===
-              'string'
-                ? (call.metadata as { callToken: string }).callToken
-                : ''
-            if (!token || !roomCodeRef.current || !hostTokenRef.current) {
-              call.close()
-              return
-            }
-            const verified = await apiJson('/api/rooms/verify-call', {
-              method: 'POST',
-              body: JSON.stringify({
-                code: roomCodeRef.current,
-                callToken: token,
-                hostToken: hostTokenRef.current,
-              }),
-            })
-            if (!verified.ok) {
-              call.close()
-              return
-            }
-            // Mark as known viewer without a data connection.
-            viewersRef.current.set(call.peer, {
-              peer: call.peer,
-              open: true,
-              close: () => undefined,
-              send: () => undefined,
-            } as unknown as DataConnection)
-            syncViewerCount()
-          }
-
-          call.answer(outboundStream())
-          callsRef.current.set(call.peer, call)
-          attachCallHandlers(call)
-        })()
-      })
-
-      peer.on('error', (err) => {
-        if (disposedRef.current) return
-        setError(
-          err.type === 'peer-unavailable'
-            ? 'Falha ao abrir a sala. Tente novamente.'
-            : 'Falha ao abrir a sala. Verifique a conexão e tente novamente.',
-        )
-        setStatus('error')
-        cleanupPeer()
-        reject(new Error('peer_error'))
-      })
-
-      peer.on('disconnected', () => {
-        if (!disposedRef.current && peerRef.current && !peerRef.current.destroyed) {
-          peerRef.current.reconnect()
-        }
-      })
-    })
-  }, [
-    acceptViewer,
-    attachCallHandlers,
-    cleanupPeer,
-    ensurePlaceholder,
-    outboundStream,
-    pushMediaToViewer,
-    syncViewerCount,
-  ])
+      }
+      void sendHeartbeat()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+    }
+  }, [sendHeartbeat])
 
   useEffect(() => {
     return () => {
