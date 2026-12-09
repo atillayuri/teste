@@ -685,10 +685,11 @@ export default function LumeApp() {
       await host.start()
       startTransition(() => setMode('host'))
     } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
       setHomeError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível criar a sala agora. Tente de novo.',
+        !raw || raw === 'peer_error'
+          ? 'Não foi possível criar a sala agora. Tente de novo.'
+          : raw,
       )
     }
   }
@@ -702,10 +703,11 @@ export default function LumeApp() {
       window.history.replaceState({}, '', url)
       startTransition(() => setMode('viewer'))
     } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
       setHomeError(
-        err instanceof Error
-          ? err.message
-          : 'Sala não encontrada ou indisponível. Confira o código.',
+        !raw || raw === 'peer_error'
+          ? 'Sala não encontrada ou indisponível. Confira o código.'
+          : raw,
       )
     }
   }

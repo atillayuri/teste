@@ -8,9 +8,8 @@ import {
   unlockSenderNativeResolution,
 } from '../lib/displayCapture'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
-import { peerOptions } from '../lib/peerConfig'
+import { resolvePeerOptions } from '../lib/peerConfig'
 
-const getPeerOptions = () => peerOptions()
 const HEARTBEAT_MS = 12_000
 
 export type HostStatus =
@@ -217,10 +216,11 @@ export function useHostSession(): HostSession {
   }, [pushMediaToViewer])
 
   const openPeer = useCallback((): Promise<string> => {
-    return new Promise((resolve, reject) => {
+    return (async () => {
       destroyPeer()
-
-      const peer = new Peer(getPeerOptions())
+      const options = await resolvePeerOptions()
+      return await new Promise<string>((resolve, reject) => {
+      const peer = new Peer(options)
       peerRef.current = peer
 
       peer.on('connection', (conn) => {
@@ -321,7 +321,11 @@ export function useHostSession(): HostSession {
         peer.off('open', onOpen)
         peer.off('error', onError)
         if (disposedRef.current || destroyingRef.current) return
-        reject(new Error('peer_error'))
+        reject(
+          new Error(
+            'Falha ao abrir a sala. Verifique a conexão e tente novamente.',
+          ),
+        )
       }
 
       peer.on('open', onOpen)
@@ -353,7 +357,8 @@ export function useHostSession(): HostSession {
         }
         scheduleRebuild()
       })
-    })
+      })
+    })()
   }, [
     acceptViewer,
     attachCallHandlers,
@@ -499,10 +504,12 @@ export function useHostSession(): HostSession {
       setStatus('ready')
     } catch {
       if (disposedRef.current) return
-      setError('Falha ao abrir a sala. Verifique a conexão e tente novamente.')
+      const message =
+        'Falha ao abrir a sala. Verifique a conexão e tente novamente.'
+      setError(message)
       setStatus('error')
       cleanupPeer()
-      throw new Error('peer_error')
+      throw new Error(message)
     }
   }, [cleanupPeer, ensurePlaceholder, openPeer])
 

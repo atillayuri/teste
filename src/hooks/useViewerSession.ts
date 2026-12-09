@@ -3,9 +3,8 @@ import Peer, { type DataConnection, type MediaConnection } from 'peerjs'
 import { apiJson } from '../lib/clientRoom'
 import { streamHasLiveVideo } from '../lib/liveVideo'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
-import { peerOptions } from '../lib/peerConfig'
+import { resolvePeerOptions } from '../lib/peerConfig'
 
-const getPeerOptions = () => peerOptions()
 const POLL_MS = 4_000
 
 export type ViewerStatus =
@@ -288,8 +287,9 @@ export function useViewerSession(): ViewerSession {
         callToken: joined.data.callToken,
       }
 
+      const options = await resolvePeerOptions()
       await new Promise<void>((resolve, reject) => {
-        const peer = new Peer(getPeerOptions())
+        const peer = new Peer(options)
         peerRef.current = peer
 
         peer.on('open', () => {
@@ -337,10 +337,11 @@ export function useViewerSession(): ViewerSession {
             }, 2500)
             return
           }
-          setError('Não foi possível conectar à transmissão.')
+          const message = 'Não foi possível conectar à transmissão.'
+          setError(message)
           setStatus('error')
           cleanup()
-          reject(new Error('peer_error'))
+          reject(new Error(message))
         })
       })
     },
