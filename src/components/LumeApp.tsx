@@ -11,6 +11,10 @@ import {
   readSalaFromUrl,
 } from '../lib/clientRoom'
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
+import {
+  streamHasLiveVideo,
+  videoElementHasPicture,
+} from '../lib/liveVideo'
 import ThemeToggle from './ThemeToggle'
 
 type Mode = 'home' | 'host' | 'viewer'
@@ -41,30 +45,117 @@ function BrandMark() {
   )
 }
 
-function useFullscreen(targetRef: RefObject<HTMLElement | null>) {
+type VideoEl = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void
+  webkitExitFullscreen?: () => void
+  webkitDisplayingFullscreen?: boolean
+}
+
+function useFullscreen(
+  targetRef: RefObject<HTMLElement | null>,
+  videoRef?: RefObject<HTMLVideoElement | null>,
+) {
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const cssFallbackRef = useRef(false)
 
   useEffect(() => {
-    const onChange = () => {
-      setIsFullscreen(document.fullscreenElement === targetRef.current)
+    const sync = () => {
+      const el = targetRef.current
+      const video = videoRef?.current as VideoEl | null | undefined
+      const native =
+        document.fullscreenElement === el ||
+        // Safari / older WebKit
+        (document as Document & { webkitFullscreenElement?: Element })
+          .webkitFullscreenElement === el ||
+        video?.webkitDisplayingFullscreen === true
+      setIsFullscreen(native || cssFallbackRef.current)
     }
-    document.addEventListener('fullscreenchange', onChange)
-    return () => document.removeEventListener('fullscreenchange', onChange)
-  }, [targetRef])
+    document.addEventListener('fullscreenchange', sync)
+    document.addEventListener('webkitfullscreenchange', sync as EventListener)
+    const video = videoRef?.current
+    video?.addEventListener('webkitbeginfullscreen', sync)
+    video?.addEventListener('webkitendfullscreen', sync)
+    return () => {
+      document.removeEventListener('fullscreenchange', sync)
+      document.removeEventListener('webkitfullscreenchange', sync as EventListener)
+      video?.removeEventListener('webkitbeginfullscreen', sync)
+      video?.removeEventListener('webkitendfullscreen', sync)
+    }
+  }, [targetRef, videoRef])
 
   const toggleFullscreen = async () => {
     const el = targetRef.current
+    const video = videoRef?.current as VideoEl | null | undefined
     if (!el) return
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element
+      webkitExitFullscreen?: () => Promise<void> | void
+    }
+    const nativeActive =
+      document.fullscreenElement === el || doc.webkitFullscreenElement === el
+
     try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen()
-      } else {
-        await el.requestFullscreen()
+      if (nativeActive || cssFallbackRef.current || video?.webkitDisplayingFullscreen) {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen()
+        } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen()
+        } else if (video?.webkitDisplayingFullscreen && video.webkitExitFullscreen) {
+          video.webkitExitFullscreen()
+        }
+        cssFallbackRef.current = false
+        el.classList.remove('is-css-fullscreen')
+        document.documentElement.classList.remove('lume-fs-lock')
+        setIsFullscreen(false)
+        return
       }
+
+      const req =
+        el.requestFullscreen?.bind(el) ||
+        (
+          el as HTMLElement & {
+            webkitRequestFullscreen?: () => Promise<void> | void
+          }
+        ).webkitRequestFullscreen?.bind(el)
+
+      if (req) {
+        try {
+          await req()
+          setIsFullscreen(true)
+          return
+        } catch {
+          // Fall through to iOS video fullscreen / CSS fallback.
+        }
+      }
+
+      if (video?.webkitEnterFullscreen) {
+        try {
+          video.webkitEnterFullscreen()
+          setIsFullscreen(true)
+          return
+        } catch {
+          // Fall through to CSS fallback for installed PWAs.
+        }
+      }
+
+      cssFallbackRef.current = true
+      el.classList.add('is-css-fullscreen')
+      document.documentElement.classList.add('lume-fs-lock')
+      setIsFullscreen(true)
     } catch {
-      // Browser may block fullscreen without a gesture or support.
+      cssFallbackRef.current = true
+      el.classList.add('is-css-fullscreen')
+      document.documentElement.classList.add('lume-fs-lock')
+      setIsFullscreen(true)
     }
   }
+
+  useEffect(() => {
+    return () => {
+      document.documentElement.classList.remove('lume-fs-lock')
+    }
+  }, [])
 
   return { isFullscreen, toggleFullscreen }
 }
@@ -94,6 +185,7 @@ function VideoSurface({
   const localFrameRef = useRef<HTMLDivElement>(null)
   const ref = videoRef ?? localRef
   const shellRef = frameRef ?? localFrameRef
+  const [hasPicture, setHasPicture] = useState(false)
 
   useEffect(() => {
     const el = ref.current
@@ -116,20 +208,47 @@ function VideoSurface({
     }
   }, [muted, volume, ref])
 
-  const hasLiveVideo =
-    !!stream &&
-    stream.getVideoTracks().some((track) => {
-      if (track.readyState !== 'live' || track.muted) return false
-      const settings = track.getSettings?.() ?? {}
-      // Ignore PeerJS placeholder canvas (16×16).
-      if ((settings.width ?? 0) <= 32 && (settings.height ?? 0) <= 32) return false
-      return true
-    })
+  useEffect(() => {
+    const el = ref.current
+    if (!el) {
+      setHasPicture(false)
+      return
+    }
+
+    const refresh = () => {
+      setHasPicture(
+        videoElementHasPicture(el) || streamHasLiveVideo(stream),
+      )
+    }
+    refresh()
+    el.addEventListener('loadedmetadata', refresh)
+    el.addEventListener('loadeddata', refresh)
+    el.addEventListener('resize', refresh)
+    el.addEventListener('playing', refresh)
+    el.addEventListener('timeupdate', refresh)
+    const timer = window.setInterval(refresh, 1000)
+    return () => {
+      el.removeEventListener('loadedmetadata', refresh)
+      el.removeEventListener('loadeddata', refresh)
+      el.removeEventListener('resize', refresh)
+      el.removeEventListener('playing', refresh)
+      el.removeEventListener('timeupdate', refresh)
+      window.clearInterval(timer)
+    }
+  }, [stream, ref])
 
   return (
-    <div className={`video-frame ${isFullscreen ? 'is-fullscreen' : ''}`} ref={shellRef}>
-      <video ref={ref} autoPlay playsInline muted={muted === true || volume === 0} />
-      {!hasLiveVideo && (
+    <div
+      className={`video-frame ${isFullscreen ? 'is-fullscreen' : ''}`}
+      ref={shellRef}
+    >
+      <video
+        ref={ref}
+        autoPlay
+        playsInline
+        muted={muted === true || volume === 0}
+      />
+      {!hasPicture && (
         <div className="video-empty">
           <strong>{emptyTitle}</strong>
           <span>{emptyHint}</span>
@@ -142,7 +261,7 @@ function VideoSurface({
           onClick={() => void onToggleFullscreen()}
           title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
         >
-          {isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+          {isFullscreen ? 'Sair' : 'Tela cheia'}
         </button>
       )}
     </div>
@@ -155,20 +274,16 @@ function MediaControls({
   disabled,
   hasStreamAudio,
   audioHint,
-  isFullscreen,
   onVolumeChange,
   onToggleMute,
-  onToggleFullscreen,
 }: {
   volume: number
   muted: boolean
   disabled?: boolean
   hasStreamAudio?: boolean
   audioHint?: string
-  isFullscreen?: boolean
   onVolumeChange: (value: number) => void
   onToggleMute: () => void
-  onToggleFullscreen: () => void
 }) {
   const silent = muted || volume === 0
 
@@ -198,14 +313,6 @@ function MediaControls({
         />
         <strong>{silent ? 0 : Math.round(volume * 100)}%</strong>
       </label>
-      <button
-        className="btn btn-secondary"
-        type="button"
-        onClick={onToggleFullscreen}
-        title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-      >
-        {isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
-      </button>
       {hasStreamAudio === false && audioHint && (
         <span className="audio-hint">{audioHint}</span>
       )}
@@ -219,7 +326,7 @@ function useMediaMonitor(defaultMuted = true) {
   const [volume, setVolume] = useState(1)
   const [muted, setMuted] = useState(defaultMuted)
   const lastVolume = useRef(1)
-  const { isFullscreen, toggleFullscreen } = useFullscreen(frameRef)
+  const { isFullscreen, toggleFullscreen } = useFullscreen(frameRef, videoRef)
 
   const onVolumeChange = (value: number) => {
     setVolume(value)
@@ -427,10 +534,8 @@ function HostRoom({
             ? 'Sem áudio capturado. Pare e inicie de novo marcando “Compartilhar áudio” no Chrome.'
             : 'Monitorar o áudio aqui pode gerar eco se o som do sistema estiver ligado.'
         }
-        isFullscreen={media.isFullscreen}
         onVolumeChange={media.onVolumeChange}
         onToggleMute={media.onToggleMute}
-        onToggleFullscreen={() => void media.toggleFullscreen()}
       />
 
       <div className="stage-actions">
@@ -533,10 +638,8 @@ function ViewerRoom({
         disabled={!watching && !remoteStream}
         hasStreamAudio={watching ? hasRemoteAudio : undefined}
         audioHint="Sem áudio nesta live (o anfitrião precisa marcar “Compartilhar áudio” no Chrome)."
-        isFullscreen={media.isFullscreen}
         onVolumeChange={media.onVolumeChange}
         onToggleMute={media.onToggleMute}
-        onToggleFullscreen={() => void media.toggleFullscreen()}
       />
 
       <div className="stage-actions">

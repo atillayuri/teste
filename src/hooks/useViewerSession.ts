@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Peer, { type DataConnection, type MediaConnection } from 'peerjs'
 import { apiJson } from '../lib/clientRoom'
+import { streamHasLiveVideo } from '../lib/liveVideo'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { peerOptions } from '../lib/peerConfig'
 
@@ -32,16 +33,6 @@ function joinErrorMessage(_status: number, error: string): string {
     return 'Muitas tentativas. Aguarde um pouco e tente de novo.'
   }
   return 'Não foi possível entrar na sala.'
-}
-
-function streamHasLiveVideo(stream: MediaStream | null): boolean {
-  if (!stream) return false
-  return stream.getVideoTracks().some((t) => {
-    if (t.readyState !== 'live' || !t.enabled) return false
-    const settings = t.getSettings?.() ?? {}
-    if ((settings.width ?? 0) <= 32 && (settings.height ?? 0) <= 32) return false
-    return true
-  })
 }
 
 export function useViewerSession(): ViewerSession {
