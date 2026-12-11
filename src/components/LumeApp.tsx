@@ -803,15 +803,6 @@ export default function LumeApp() {
           onLeave={goHome}
         />
       )}
-
-      {mode === 'home' && (
-        <p className="footer-note">
-          Qualquer pessoa com o link ou código entra na live. App instalável
-          (PWA): no celular, use “Adicionar à tela inicial”. A sinalização usa o
-          sinalização no próprio Lume; o áudio/vídeo vai peer-to-peer com STUN
-          do Google.
-        </p>
-      )}
     </div>
   )
 }
