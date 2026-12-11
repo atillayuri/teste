@@ -1,36 +1,41 @@
 import type { PeerJSOption } from 'peerjs'
 
-/** STUN + public TURN so mobile networks can complete ICE. */
-const iceServers: RTCIceServer[] = [
+const fallbackIce: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
-  {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
 ]
 
 const debug =
   typeof process !== 'undefined' && process.env.NODE_ENV === 'production' ? 0 : 1
 
-function cloudOptions(): PeerJSOption {
-  return { debug, config: { iceServers } }
+async function loadIceServers(): Promise<RTCIceServer[]> {
+  if (typeof window === 'undefined') return fallbackIce
+  try {
+    const response = await fetch('/api/ice', { cache: 'no-store' })
+    if (!response.ok) return fallbackIce
+    const payload = (await response.json()) as { iceServers?: RTCIceServer[] }
+    if (Array.isArray(payload.iceServers) && payload.iceServers.length > 0) {
+      return payload.iceServers
+    }
+  } catch {
+    // Keep public STUN if the config endpoint is unavailable.
+  }
+  return fallbackIce
 }
 
-function localOptions(): PeerJSOption {
-  if (typeof window === 'undefined') return cloudOptions()
+function cloudOptions(iceServers: RTCIceServer[]): PeerJSOption {
+  return {
+    debug,
+    config: {
+      iceServers,
+      iceCandidatePoolSize: 4,
+    },
+  }
+}
+
+function localOptions(iceServers: RTCIceServer[]): PeerJSOption {
+  if (typeof window === 'undefined') return cloudOptions(iceServers)
   const port = window.location.port
     ? Number(window.location.port)
     : window.location.protocol === 'https:'
@@ -42,7 +47,10 @@ function localOptions(): PeerJSOption {
     path: '/peerjs',
     secure: window.location.protocol === 'https:',
     debug,
-    config: { iceServers },
+    config: {
+      iceServers,
+      iceCandidatePoolSize: 4,
+    },
   }
 }
 
@@ -50,17 +58,18 @@ let cached: PeerJSOption | null = null
 let resolving: Promise<PeerJSOption> | null = null
 
 /**
- * Prefer same-origin PeerServer (server.mjs) when it is actually mounted.
- * Grok Build hosting serves Next without that broker, so fall back to the
- * public PeerJS cloud instead of failing with peer_error.
+ * Prefer same-origin PeerServer when it is mounted.
+ * Published hosting has no /peerjs broker, so use the public PeerJS cloud.
+ * Dead public TURN is omitted; CGNAT viewers fall back to the HTTPS relay.
  */
 export async function resolvePeerOptions(): Promise<PeerJSOption> {
   if (cached) return cached
   if (resolving) return resolving
 
   resolving = (async () => {
+    const iceServers = await loadIceServers()
     if (typeof window === 'undefined') {
-      cached = cloudOptions()
+      cached = cloudOptions(iceServers)
       return cached
     }
 
@@ -69,7 +78,7 @@ export async function resolvePeerOptions(): Promise<PeerJSOption> {
       if (response.ok) {
         const payload = (await response.json()) as { name?: string }
         if (typeof payload.name === 'string' && payload.name.includes('PeerJS')) {
-          cached = localOptions()
+          cached = localOptions(iceServers)
           return cached
         }
       }
@@ -77,7 +86,7 @@ export async function resolvePeerOptions(): Promise<PeerJSOption> {
       // Use cloud broker.
     }
 
-    cached = cloudOptions()
+    cached = cloudOptions(iceServers)
     return cached
   })()
 
@@ -88,7 +97,6 @@ export async function resolvePeerOptions(): Promise<PeerJSOption> {
   }
 }
 
-/** Sync snapshot for non-async call sites; prefer resolvePeerOptions(). */
 export function peerOptions(): PeerJSOption {
-  return cached ?? cloudOptions()
+  return cached ?? cloudOptions(fallbackIce)
 }

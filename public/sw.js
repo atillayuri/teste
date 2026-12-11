@@ -1,5 +1,5 @@
 /* Lume service worker — app shell cache for installability / offline home. */
-const CACHE = 'lume-shell-v6'
+const CACHE = 'lume-shell-v7'
 
 const PRECACHE = ['/', '/manifest.webmanifest', '/favicon.svg', '/icons/icon-192.png', '/icons/icon-512.png']
 
@@ -32,6 +32,7 @@ self.addEventListener('fetch', (event) => {
 
   // Never cache room/auth APIs — always network.
   if (url.pathname.startsWith('/api/')) return
+  if (url.pathname.startsWith('/peerjs')) return
 
   // Navigations: network first, fall back to cached shell.
   if (request.mode === 'navigate') {

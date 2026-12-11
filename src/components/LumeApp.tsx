@@ -15,6 +15,7 @@ import {
   streamHasLiveVideo,
   videoElementHasPicture,
 } from '../lib/liveVideo'
+import { startRelayPlayer } from '../lib/relayPlayer'
 import ThemeToggle from './ThemeToggle'
 
 type Mode = 'home' | 'host' | 'viewer'
@@ -170,6 +171,7 @@ function VideoSurface({
   frameRef,
   onToggleFullscreen,
   isFullscreen,
+  relayRoom,
 }: {
   stream: MediaStream | null
   muted?: boolean
@@ -180,23 +182,26 @@ function VideoSurface({
   frameRef?: RefObject<HTMLDivElement | null>
   onToggleFullscreen?: () => void
   isFullscreen?: boolean
+  relayRoom?: string | null
 }) {
   const localRef = useRef<HTMLVideoElement>(null)
   const localFrameRef = useRef<HTMLDivElement>(null)
   const ref = videoRef ?? localRef
   const shellRef = frameRef ?? localFrameRef
   const [hasPicture, setHasPicture] = useState(false)
+  const [relayOn, setRelayOn] = useState(false)
 
   useEffect(() => {
     const el = ref.current
     if (!el) return
+    if (relayOn) return
     el.srcObject = stream
     el.volume = Math.min(1, Math.max(0, volume))
     el.muted = muted === true || volume === 0
     if (stream) {
       void el.play().catch(() => undefined)
     }
-  }, [stream, ref])
+  }, [stream, ref, relayOn])
 
   useEffect(() => {
     const el = ref.current
@@ -217,7 +222,8 @@ function VideoSurface({
 
     const refresh = () => {
       setHasPicture(
-        videoElementHasPicture(el) || streamHasLiveVideo(stream),
+        videoElementHasPicture(el) ||
+          (!relayOn && streamHasLiveVideo(stream) && !!el.srcObject),
       )
     }
     refresh()
@@ -236,6 +242,31 @@ function VideoSurface({
       window.clearInterval(timer)
     }
   }, [stream, ref])
+
+  useEffect(() => {
+    if (!relayRoom) {
+      setRelayOn(false)
+      return
+    }
+    const started = Date.now()
+    const timer = window.setInterval(() => {
+      const el = ref.current
+      if (videoElementHasPicture(el) && el?.srcObject) {
+        setRelayOn(false)
+        return
+      }
+      if (Date.now() - started > 3500 && !videoElementHasPicture(el)) {
+        setRelayOn(true)
+      }
+    }, 500)
+    return () => window.clearInterval(timer)
+  }, [relayRoom, stream, ref])
+
+  useEffect(() => {
+    const el = ref.current
+    if (!relayOn || !relayRoom || !el) return
+    return startRelayPlayer(el, relayRoom, () => true)
+  }, [relayOn, relayRoom, ref])
 
   return (
     <div
@@ -628,6 +659,7 @@ function ViewerRoom({
         frameRef={media.frameRef}
         isFullscreen={media.isFullscreen}
         onToggleFullscreen={media.toggleFullscreen}
+        relayRoom={roomCode}
         emptyTitle="Aguardando a tela"
         emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
       />

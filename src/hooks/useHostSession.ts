@@ -7,6 +7,7 @@ import {
   preferNativeVideoTrack,
   unlockSenderNativeResolution,
 } from '../lib/displayCapture'
+import { startHostRelay } from '../lib/hostRelay'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
 
@@ -54,6 +55,7 @@ export function useHostSession(): HostSession {
   const rebuildTimerRef = useRef<number | null>(null)
   const peerIdRef = useRef<string | null>(null)
   const openPeerRef = useRef<() => Promise<string>>(async () => '')
+  const stopRelayRef = useRef<(() => void) | null>(null)
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(viewersRef.current.size)
@@ -131,6 +133,8 @@ export function useHostSession(): HostSession {
   )
 
   const cleanupStream = useCallback(() => {
+    stopRelayRef.current?.()
+    stopRelayRef.current = null
     streamRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current = null
     setLocalStream(null)
@@ -417,6 +421,12 @@ export function useHostSession(): HostSession {
       streamRef.current = stream
       setLocalStream(stream)
       setStatus('sharing')
+      stopRelayRef.current?.()
+      const code = roomCodeRef.current
+      const hostToken = hostTokenRef.current
+      if (code && hostToken) {
+        stopRelayRef.current = startHostRelay({ stream, code, hostToken })
+      }
 
       for (const viewerId of viewersRef.current.keys()) {
         pushMediaToViewer(viewerId)
