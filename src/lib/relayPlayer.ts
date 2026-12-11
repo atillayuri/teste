@@ -64,13 +64,21 @@ export function startRelayPlayer(
     if (stopped || !isActive()) return
     if (typeof MediaSource === 'undefined') return
     try {
-      const params = new URLSearchParams({
-        code: roomCode,
-        sessionId,
-        after: String(after),
-      })
-      const response = await fetch(`/api/rooms/relay?${params}`, {
+      const relayTicket =
+        typeof sessionStorage === 'undefined'
+          ? ''
+          : (sessionStorage.getItem(`lume-relay-${roomCode}`) ?? '')
+      if (!relayTicket) return
+      const response = await fetch('/api/rooms/relay', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
         cache: 'no-store',
+        body: JSON.stringify({
+          code: roomCode,
+          relayTicket,
+          sessionId,
+          after,
+        }),
       })
       if (!response.ok) return
       const data = (await response.json()) as {

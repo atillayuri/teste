@@ -11,7 +11,7 @@ import { resolveStage } from '../../../../src/lib/stage'
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
-  const limited = rateLimit(clientKey(request, 'rooms-join'), 40, 60_000)
+  const limited = await rateLimit(clientKey(request, 'rooms-join'), 40, 60_000)
   if (!limited.ok) {
     return json(
       { error: 'rate_limited', retryAfterSec: limited.retryAfterSec },
@@ -31,18 +31,17 @@ export async function POST(request: Request) {
 
   const stage = resolveStage(request)
   const room = await getActiveRoom(code, stage)
-  if (!room) return json({ error: 'room_not_found' }, 404)
-
-  if (!isHostOnline(room)) {
-    return json({ error: 'host_offline', code }, 409)
+  if (!room || !isHostOnline(room)) {
+    return json({ error: 'room_not_found' }, 404)
   }
 
   try {
-    const callToken = await issueCallToken(code, stage)
+    const issued = await issueCallToken(code, stage)
     return json({
       code,
       peerId: room.peer_id,
-      callToken,
+      callToken: issued.callToken,
+      relayTicket: issued.relayTicket,
       hostOnline: true,
     })
   } catch {

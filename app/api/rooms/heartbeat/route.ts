@@ -7,7 +7,7 @@ import { resolveStage } from '../../../../src/lib/stage'
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
-  const limited = rateLimit(clientKey(request, 'rooms-heartbeat'), 120, 60_000)
+  const limited = await rateLimit(clientKey(request, 'rooms-heartbeat'), 120, 60_000)
   if (!limited.ok) {
     return json(
       { error: 'rate_limited', retryAfterSec: limited.retryAfterSec },

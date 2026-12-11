@@ -2,6 +2,7 @@ import type { IdentityStage } from '../../cursor/identity'
 import { sql } from './db'
 import {
   createCallToken,
+  createRelayTicket,
   createHostToken,
   createPeerId,
   createRoomCode,
@@ -24,6 +25,13 @@ type RoomRow = {
 
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
   await sql(`delete from rooms where stage = $1 and expires_at <= now()`, [stage])
+  await sql(
+    `delete from call_tokens
+     where stage = $1
+       and (expires_at <= now() or created_at < now() - interval '4 hours')`,
+    [stage],
+  )
+  await sql(`delete from rate_limits where reset_at <= now()`)
 }
 
 export async function createRoom(
@@ -107,18 +115,50 @@ export async function heartbeatRoom(input: {
 export async function issueCallToken(
   roomCode: string,
   stage: IdentityStage,
-): Promise<string> {
+): Promise<{ callToken: string; relayTicket: string }> {
   await purgeExpired(stage)
 
+  const counts = await sql<{ n: string | number }>(
+    `select count(*)::int as n
+     from call_tokens
+     where room_code = $1 and stage = $2 and expires_at > now()`,
+    [roomCode, stage],
+  )
+  if (Number(counts[0]?.n ?? 0) >= 200) {
+    throw new Error('room_busy')
+  }
+
   const token = createCallToken()
+  const relayTicket = createRelayTicket()
   const viewerId = createViewerId()
   const expiresAt = new Date(Date.now() + TOKEN_TTL_MS).toISOString()
+  const relayExpiresAt = new Date(Date.now() + ROOM_TTL_MS).toISOString()
   await sql(
-    `insert into call_tokens (token, room_code, viewer_sub, expires_at, stage)
-     values ($1, $2, $3, $4, $5)`,
-    [token, roomCode, viewerId, expiresAt, stage],
+    `insert into call_tokens
+       (token, room_code, viewer_sub, expires_at, stage, relay_ticket, relay_expires_at)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [token, roomCode, viewerId, expiresAt, stage, relayTicket, relayExpiresAt],
   )
-  return token
+  return { callToken: token, relayTicket }
+}
+
+export async function authorizeRelayTicket(input: {
+  roomCode: string
+  relayTicket: string
+  stage: IdentityStage
+}): Promise<boolean> {
+  const ticket = input.relayTicket.trim()
+  if (!ticket || ticket.length > 128) return false
+  const rows = await sql<{ token: string }>(
+    `select token
+     from call_tokens
+     where relay_ticket = $1
+       and room_code = $2
+       and stage = $3
+       and relay_expires_at > now()`,
+    [ticket, input.roomCode, input.stage],
+  )
+  return rows.length > 0
 }
 
 export async function verifyCallToken(input: {

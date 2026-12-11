@@ -265,34 +265,8 @@ export function useHostSession(): HostSession {
           }
 
           if (!viewersRef.current.has(call.peer)) {
-            const token =
-              typeof (call.metadata as { callToken?: string } | undefined)
-                ?.callToken === 'string'
-                ? (call.metadata as { callToken: string }).callToken
-                : ''
-            if (!token || !roomCodeRef.current || !hostTokenRef.current) {
-              call.close()
-              return
-            }
-            const verified = await apiJson('/api/rooms/verify-call', {
-              method: 'POST',
-              body: JSON.stringify({
-                code: roomCodeRef.current,
-                callToken: token,
-                hostToken: hostTokenRef.current,
-              }),
-            })
-            if (!verified.ok) {
-              call.close()
-              return
-            }
-            viewersRef.current.set(call.peer, {
-              peer: call.peer,
-              open: true,
-              close: () => undefined,
-              send: () => undefined,
-            } as unknown as DataConnection)
-            syncViewerCount()
+            call.close()
+            return
           }
 
           call.answer(outboundStream())

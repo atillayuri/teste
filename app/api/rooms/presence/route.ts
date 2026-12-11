@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic'
 
 /** Lightweight poll for late joiners — no call token minted. */
 export async function POST(request: Request) {
-  const limited = rateLimit(clientKey(request, 'rooms-presence'), 60, 60_000)
+  const limited = await rateLimit(clientKey(request, 'rooms-presence'), 60, 60_000)
   if (!limited.ok) {
     return json(
       { error: 'rate_limited', retryAfterSec: limited.retryAfterSec },

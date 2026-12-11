@@ -118,16 +118,20 @@ export function useViewerSession(): ViewerSession {
       code: string
       peerId: string
       callToken: string
+      relayTicket?: string
     }>('/api/rooms/join', {
       method: 'POST',
       body: JSON.stringify({ code }),
     })
     if (!joined.ok) {
-      if (joined.error === 'host_offline') {
-        setError(joinErrorMessage(joined.status, joined.error))
+      if (joined.error === 'host_offline' || joined.error === 'room_not_found') {
+        setError('Anfitrião reconectando. Entrando de novo em instantes…')
         setStatus('waiting')
       }
       return null
+    }
+    if (joined.data.relayTicket) {
+      sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
     }
     sessionRef.current = {
       peerId: joined.data.peerId,
@@ -147,7 +151,6 @@ export function useViewerSession(): ViewerSession {
 
       const conn = peer.connect(hostPeerId, {
         reliable: true,
-        metadata: { callToken },
       })
       connRef.current = conn
 
@@ -258,14 +261,15 @@ export function useViewerSession(): ViewerSession {
       const joined = await apiJson<{
         code: string
         peerId: string
-        callToken: string
-      }>('/api/rooms/join', {
+      callToken: string
+      relayTicket?: string
+    }>('/api/rooms/join', {
         method: 'POST',
         body: JSON.stringify({ code }),
       })
 
       if (!joined.ok) {
-        if (joined.error === 'host_offline') {
+        if (joined.error === 'host_offline' || joined.error === 'room_not_found') {
           setError(joinErrorMessage(joined.status, joined.error))
           setStatus('waiting')
           // Keep retrying until the host heartbeats again.
@@ -282,6 +286,9 @@ export function useViewerSession(): ViewerSession {
         throw new Error(message)
       }
 
+      if (joined.data.relayTicket) {
+        sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
+      }
       sessionRef.current = {
         peerId: joined.data.peerId,
         callToken: joined.data.callToken,

@@ -6,7 +6,7 @@ import { resolveStage } from '../../../src/lib/stage'
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
-  const limited = rateLimit(clientKey(request, 'rooms-create'), 8, 10 * 60_000)
+  const limited = await rateLimit(clientKey(request, 'rooms-create'), 8, 10 * 60_000)
   if (!limited.ok) {
     return json(
       { error: 'rate_limited', retryAfterSec: limited.retryAfterSec },
@@ -27,6 +27,9 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const limited = await rateLimit(clientKey(request, 'rooms-delete'), 30, 60_000)
+  if (!limited.ok) return json({ error: 'rate_limited' }, 429)
+
   let body: { code?: string; hostToken?: string }
   try {
     body = (await request.json()) as { code?: string; hostToken?: string }

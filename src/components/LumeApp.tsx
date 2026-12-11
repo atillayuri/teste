@@ -438,7 +438,7 @@ function Home({
       <aside className="hero-panel" aria-label="Entrar em uma sala">
         <h3>Entrar com código</h3>
         <p className="hint">
-          Cole o código de 6 caracteres que você recebeu e assista a transmissão.
+          Cole o código da sala que você recebeu e assista a transmissão.
         </p>
         <form className="join-form" onSubmit={submit}>
           <label>
@@ -446,11 +446,11 @@ function Home({
             <input
               value={code}
               onChange={(event) => setCode(normalizeRoomCode(event.target.value))}
-              placeholder="ABC123"
+              placeholder="ABCD2345EFGH"
               autoComplete="off"
               spellCheck={false}
               inputMode="text"
-              maxLength={8}
+              maxLength={12}
               aria-label="Código da sala"
             />
           </label>

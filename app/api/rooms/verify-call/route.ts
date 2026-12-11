@@ -1,11 +1,15 @@
 import { json } from '../../../../src/lib/auth'
 import { normalizeRoomCode } from '../../../../src/lib/roomCodes'
+import { clientKey, rateLimit } from '../../../../src/lib/rateLimit'
 import { verifyCallToken } from '../../../../src/lib/rooms'
 import { resolveStage } from '../../../../src/lib/stage'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
+  const limited = await rateLimit(clientKey(request, 'rooms-verify'), 120, 60_000)
+  if (!limited.ok) return json({ error: 'rate_limited' }, 429)
+
   let body: { code?: string; callToken?: string; hostToken?: string }
   try {
     body = (await request.json()) as {
