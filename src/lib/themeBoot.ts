@@ -1,0 +1,2 @@
+/** Runs before paint to avoid a flash of the wrong theme. */
+export const themeBootScript = `(function(){try{var m=localStorage.getItem('lume-theme');var d=window.matchMedia('(prefers-color-scheme: dark)').matches;var dark=m==='dark'||((!m||m==='system')&&d);if(m==='light')dark=false;if(m==='dark'||m==='light')document.documentElement.setAttribute('data-theme',m);else document.documentElement.removeAttribute('data-theme');document.documentElement.style.colorScheme=dark?'dark':'light';}catch(e){}})();`

@@ -1,0 +1,36 @@
+{
+  "id": "/",
+  "name": "Lume — tela ao vivo",
+  "short_name": "Lume",
+  "description": "Compartilhe sua tela ao vivo com quem tem acesso ao app.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "browser"],
+  "categories": ["productivity", "utilities"],
+  "orientation": "any",
+  "background_color": "#e8f0ef",
+  "theme_color": "#0f3d3e",
+  "prefer_related_applications": false,
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,810 @@
+'use client'
+
+import { useEffect, useRef, useState, useTransition } from 'react'
+import type { FormEvent, RefObject } from 'react'
+import { useHostSession } from '../hooks/useHostSession'
+import { useViewerSession } from '../hooks/useViewerSession'
+import {
+  apiJson,
+  inviteUrl,
+  normalizeRoomCode,
+  readSalaFromUrl,
+} from '../lib/clientRoom'
+import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
+import {
+  streamHasLiveVideo,
+  videoElementHasPicture,
+} from '../lib/liveVideo'
+import { startRelayPlayer } from '../lib/relayPlayer'
+import ThemeToggle from './ThemeToggle'
+
+type Mode = 'home' | 'host' | 'viewer'
+
+type Me = {
+  name: string
+  email: string
+  simulated?: boolean
+  visibility: string
+  anonymous?: boolean
+}
+
+function BrandMark() {
+  return (
+    <a className="brand-mark" href="/" aria-label="Lume">
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#0F3D3E" />
+        <path
+          d="M14 40c8-16 28-16 36 0"
+          stroke="#F0C75E"
+          strokeWidth="4"
+          strokeLinecap="round"
+        />
+        <circle cx="32" cy="24" r="7" fill="#F0C75E" />
+      </svg>
+      <span className="brand-word">Lume</span>
+    </a>
+  )
+}
+
+type VideoEl = HTMLVideoElement & {
+  webkitEnterFullscreen?: () => void
+  webkitExitFullscreen?: () => void
+  webkitDisplayingFullscreen?: boolean
+}
+
+function useFullscreen(
+  targetRef: RefObject<HTMLElement | null>,
+  videoRef?: RefObject<HTMLVideoElement | null>,
+) {
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const cssFallbackRef = useRef(false)
+
+  useEffect(() => {
+    const sync = () => {
+      const el = targetRef.current
+      const video = videoRef?.current as VideoEl | null | undefined
+      const native =
+        document.fullscreenElement === el ||
+        // Safari / older WebKit
+        (document as Document & { webkitFullscreenElement?: Element })
+          .webkitFullscreenElement === el ||
+        video?.webkitDisplayingFullscreen === true
+      setIsFullscreen(native || cssFallbackRef.current)
+    }
+    document.addEventListener('fullscreenchange', sync)
+    document.addEventListener('webkitfullscreenchange', sync as EventListener)
+    const video = videoRef?.current
+    video?.addEventListener('webkitbeginfullscreen', sync)
+    video?.addEventListener('webkitendfullscreen', sync)
+    return () => {
+      document.removeEventListener('fullscreenchange', sync)
+      document.removeEventListener('webkitfullscreenchange', sync as EventListener)
+      video?.removeEventListener('webkitbeginfullscreen', sync)
+      video?.removeEventListener('webkitendfullscreen', sync)
+    }
+  }, [targetRef, videoRef])
+
+  const toggleFullscreen = async () => {
+    const el = targetRef.current
+    const video = videoRef?.current as VideoEl | null | undefined
+    if (!el) return
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element
+      webkitExitFullscreen?: () => Promise<void> | void
+    }
+    const nativeActive =
+      document.fullscreenElement === el || doc.webkitFullscreenElement === el
+
+    try {
+      if (nativeActive || cssFallbackRef.current || video?.webkitDisplayingFullscreen) {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen()
+        } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen()
+        } else if (video?.webkitDisplayingFullscreen && video.webkitExitFullscreen) {
+          video.webkitExitFullscreen()
+        }
+        cssFallbackRef.current = false
+        el.classList.remove('is-css-fullscreen')
+        document.documentElement.classList.remove('lume-fs-lock')
+        setIsFullscreen(false)
+        return
+      }
+
+      const req =
+        el.requestFullscreen?.bind(el) ||
+        (
+          el as HTMLElement & {
+            webkitRequestFullscreen?: () => Promise<void> | void
+          }
+        ).webkitRequestFullscreen?.bind(el)
+
+      if (req) {
+        try {
+          await req()
+          setIsFullscreen(true)
+          return
+        } catch {
+          // Fall through to iOS video fullscreen / CSS fallback.
+        }
+      }
+
+      if (video?.webkitEnterFullscreen) {
+        try {
+          video.webkitEnterFullscreen()
+          setIsFullscreen(true)
+          return
+        } catch {
+          // Fall through to CSS fallback for installed PWAs.
+        }
+      }
+
+      cssFallbackRef.current = true
+      el.classList.add('is-css-fullscreen')
+      document.documentElement.classList.add('lume-fs-lock')
+      setIsFullscreen(true)
+    } catch {
+      cssFallbackRef.current = true
+      el.classList.add('is-css-fullscreen')
+      document.documentElement.classList.add('lume-fs-lock')
+      setIsFullscreen(true)
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      document.documentElement.classList.remove('lume-fs-lock')
+    }
+  }, [])
+
+  return { isFullscreen, toggleFullscreen }
+}
+
+function VideoSurface({
+  stream,
+  muted,
+  volume = 1,
+  emptyTitle,
+  emptyHint,
+  videoRef,
+  frameRef,
+  onToggleFullscreen,
+  isFullscreen,
+  relayRoom,
+}: {
+  stream: MediaStream | null
+  muted?: boolean
+  volume?: number
+  emptyTitle: string
+  emptyHint: string
+  videoRef?: RefObject<HTMLVideoElement | null>
+  frameRef?: RefObject<HTMLDivElement | null>
+  onToggleFullscreen?: () => void
+  isFullscreen?: boolean
+  relayRoom?: string | null
+}) {
+  const localRef = useRef<HTMLVideoElement>(null)
+  const localFrameRef = useRef<HTMLDivElement>(null)
+  const ref = videoRef ?? localRef
+  const shellRef = frameRef ?? localFrameRef
+  const [hasPicture, setHasPicture] = useState(false)
+  const [relayOn, setRelayOn] = useState(false)
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    if (relayOn) return
+    el.srcObject = stream
+    el.volume = Math.min(1, Math.max(0, volume))
+    el.muted = muted === true || volume === 0
+    if (stream) {
+      void el.play().catch(() => undefined)
+    }
+  }, [stream, ref, relayOn])
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.volume = Math.min(1, Math.max(0, volume))
+    el.muted = muted === true || volume === 0
+    if (!(muted === true || volume === 0)) {
+      void el.play().catch(() => undefined)
+    }
+  }, [muted, volume, ref])
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) {
+      setHasPicture(false)
+      return
+    }
+
+    const refresh = () => {
+      setHasPicture(
+        videoElementHasPicture(el) ||
+          (!relayOn && streamHasLiveVideo(stream) && !!el.srcObject),
+      )
+    }
+    refresh()
+    el.addEventListener('loadedmetadata', refresh)
+    el.addEventListener('loadeddata', refresh)
+    el.addEventListener('resize', refresh)
+    el.addEventListener('playing', refresh)
+    el.addEventListener('timeupdate', refresh)
+    const timer = window.setInterval(refresh, 700)
+    return () => {
+      el.removeEventListener('loadedmetadata', refresh)
+      el.removeEventListener('loadeddata', refresh)
+      el.removeEventListener('resize', refresh)
+      el.removeEventListener('playing', refresh)
+      el.removeEventListener('timeupdate', refresh)
+      window.clearInterval(timer)
+    }
+  }, [stream, ref, relayOn])
+
+  useEffect(() => {
+    if (!relayRoom) {
+      setRelayOn(false)
+      return
+    }
+    const started = Date.now()
+    const timer = window.setInterval(() => {
+      const el = ref.current
+      // Prefer direct WebRTC when it actually paints frames.
+      if (videoElementHasPicture(el) && el?.srcObject) {
+        setRelayOn(false)
+        return
+      }
+      // CGNAT / BH: fall back to HTTPS relay quickly.
+      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
+        setRelayOn(true)
+      }
+    }, 350)
+    return () => window.clearInterval(timer)
+  }, [relayRoom, stream, ref])
+
+  useEffect(() => {
+    const el = ref.current
+    if (!relayOn || !relayRoom || !el) return
+    return startRelayPlayer(el, relayRoom, () => true)
+  }, [relayOn, relayRoom, ref])
+
+  return (
+    <div
+      className={`video-frame ${isFullscreen ? 'is-fullscreen' : ''}`}
+      ref={shellRef}
+    >
+      <video
+        ref={ref}
+        autoPlay
+        playsInline
+        muted={muted === true || volume === 0}
+      />
+      {!hasPicture && (
+        <div className="video-empty">
+          <strong>{emptyTitle}</strong>
+          <span>{emptyHint}</span>
+        </div>
+      )}
+      {onToggleFullscreen && (
+        <button
+          className="btn btn-secondary video-fullscreen-btn"
+          type="button"
+          onClick={() => void onToggleFullscreen()}
+          title={isFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}
+        >
+          {isFullscreen ? 'Sair' : 'Tela cheia'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function MediaControls({
+  volume,
+  muted,
+  disabled,
+  hasStreamAudio,
+  audioHint,
+  onVolumeChange,
+  onToggleMute,
+}: {
+  volume: number
+  muted: boolean
+  disabled?: boolean
+  hasStreamAudio?: boolean
+  audioHint?: string
+  onVolumeChange: (value: number) => void
+  onToggleMute: () => void
+}) {
+  const silent = muted || volume === 0
+
+  return (
+    <div className="media-bar" aria-label="Controles da transmissão">
+      <button
+        className={`btn ${silent ? 'btn-primary' : 'btn-secondary'} audio-mute-btn`}
+        type="button"
+        onClick={onToggleMute}
+        disabled={disabled}
+        aria-pressed={silent}
+        title={silent ? 'Ativar áudio' : 'Silenciar'}
+      >
+        {silent ? 'Ativar áudio' : 'Silenciar'}
+      </button>
+      <label className="audio-slider">
+        <span>Volume</span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={silent ? 0 : Math.round(volume * 100)}
+          disabled={disabled}
+          onChange={(event) => onVolumeChange(Number(event.target.value) / 100)}
+          aria-label="Ajustar volume da transmissão"
+        />
+        <strong>{silent ? 0 : Math.round(volume * 100)}%</strong>
+      </label>
+      {hasStreamAudio === false && audioHint && (
+        <span className="audio-hint">{audioHint}</span>
+      )}
+    </div>
+  )
+}
+
+function useMediaMonitor(defaultMuted = true) {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const frameRef = useRef<HTMLDivElement>(null)
+  const [volume, setVolume] = useState(1)
+  const [muted, setMuted] = useState(defaultMuted)
+  const lastVolume = useRef(1)
+  const { isFullscreen, toggleFullscreen } = useFullscreen(frameRef, videoRef)
+
+  const onVolumeChange = (value: number) => {
+    setVolume(value)
+    if (value > 0) {
+      lastVolume.current = value
+      setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
+    } else {
+      setMuted(true)
+    }
+  }
+
+  const onToggleMute = () => {
+    if (muted || volume === 0) {
+      const restored = lastVolume.current > 0 ? lastVolume.current : 1
+      setVolume(restored)
+      setMuted(false)
+      void videoRef.current?.play().catch(() => undefined)
+    } else {
+      lastVolume.current = volume
+      setMuted(true)
+    }
+  }
+
+  return {
+    videoRef,
+    frameRef,
+    volume,
+    muted,
+    isFullscreen,
+    onVolumeChange,
+    onToggleMute,
+    toggleFullscreen,
+  }
+}
+
+function Home({
+  onHost,
+  onJoin,
+  busy,
+  error,
+  me,
+}: {
+  onHost: () => void
+  onJoin: (code: string) => void
+  busy: boolean
+  error: string | null
+  me: Me | null
+}) {
+  const [code, setCode] = useState('')
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    const normalized = normalizeRoomCode(code)
+    if (normalized.length < 4) return
+    onJoin(normalized)
+  }
+
+  return (
+    <section className="hero">
+      <div className="hero-copy">
+        <p className="brand-hero">Lume</p>
+        <h2>Sua tela, ao vivo — só com o link.</h2>
+        <p>
+          Crie uma sala, copie o link ou o código e envie para quem for assistir.
+          Sem login e sem instalação.
+        </p>
+        <div className="cta-row">
+          <button className="btn btn-primary" type="button" onClick={onHost} disabled={busy}>
+            {busy ? 'Abrindo sala…' : 'Compartilhar minha tela'}
+          </button>
+        </div>
+        {me && !me.anonymous && (
+          <p className="viewer-chip">Conectado como {me.name}</p>
+        )}
+      </div>
+
+      <aside className="hero-panel" aria-label="Entrar em uma sala">
+        <h3>Entrar com código</h3>
+        <p className="hint">
+          Cole o código da sala que você recebeu e assista a transmissão.
+        </p>
+        <form className="join-form" onSubmit={submit}>
+          <label>
+            Código da sala
+            <input
+              value={code}
+              onChange={(event) => setCode(normalizeRoomCode(event.target.value))}
+              placeholder="ABCD2345EFGH"
+              autoComplete="off"
+              spellCheck={false}
+              inputMode="text"
+              maxLength={12}
+              aria-label="Código da sala"
+            />
+          </label>
+          <button
+            className="btn btn-secondary"
+            type="submit"
+            disabled={busy || code.length < 4}
+          >
+            Assistir transmissão
+          </button>
+        </form>
+        {error && <div className="error-banner">{error}</div>}
+      </aside>
+    </section>
+  )
+}
+
+function HostRoom({
+  roomCode,
+  status,
+  viewerCount,
+  localStream,
+  error,
+  onShare,
+  onCamera,
+  onStopShare,
+  onEnd,
+}: {
+  roomCode: string
+  status: string
+  viewerCount: number
+  localStream: MediaStream | null
+  error: string | null
+  onShare: () => void
+  onCamera: () => void
+  onStopShare: () => void
+  onEnd: () => void
+}) {
+  const [copied, setCopied] = useState(false)
+  const [support, setSupport] = useState<CaptureSupport>({
+    canShareScreen: true,
+    preferCamera: false,
+    tip: null,
+  })
+  const sharing = status === 'sharing'
+  const media = useMediaMonitor(true)
+  const hasLocalAudio =
+    !!localStream &&
+    localStream.getAudioTracks().some((track) => track.readyState === 'live')
+
+  useEffect(() => {
+    setSupport(getCaptureSupport())
+  }, [])
+
+  const copyInvite = async () => {
+    const link = inviteUrl(roomCode)
+    try {
+      await navigator.clipboard.writeText(link)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch {
+      window.prompt('Copie o link da sala:', link)
+    }
+  }
+
+  const emptyHint = support.preferCamera
+    ? 'Neste iPhone, toque em Usar câmera para transmitir agora. A tela do sistema só funciona no Safari.'
+    : 'No computador: compartilhe a aba do app (não a tela inteira) e marque “Compartilhar áudio da aba” — assim não vai o som do PC todo.'
+
+  return (
+    <section className="stage">
+      <header className="stage-header">
+        <div className="stage-title">
+          <strong>Você está transmitindo</strong>
+          <span>
+            {viewerCount === 0
+              ? 'Ninguém assistindo ainda'
+              : viewerCount === 1
+                ? '1 pessoa assistindo'
+                : `${viewerCount} pessoas assistindo`}
+          </span>
+        </div>
+        <div className="room-chip" title="Código da sala">
+          {roomCode}
+          <button type="button" onClick={copyInvite}>
+            {copied ? 'Copiado' : 'Copiar link'}
+          </button>
+        </div>
+      </header>
+
+      <VideoSurface
+        stream={localStream}
+        volume={media.volume}
+        muted={media.muted}
+        videoRef={media.videoRef}
+        frameRef={media.frameRef}
+        isFullscreen={media.isFullscreen}
+        onToggleFullscreen={media.toggleFullscreen}
+        emptyTitle={
+          support.preferCamera ? 'Pronto para usar a câmera' : 'Tela ainda não compartilhada'
+        }
+        emptyHint={emptyHint}
+      />
+
+      <MediaControls
+        volume={media.volume}
+        muted={media.muted}
+        disabled={!sharing}
+        hasStreamAudio={sharing ? hasLocalAudio : undefined}
+        audioHint={
+          sharing && !hasLocalAudio
+            ? 'Sem áudio. Pare e compartilhe de novo a aba do app com “Compartilhar áudio da aba” marcado.'
+            : 'Só o áudio da aba/app entra na live (não o som do PC inteiro).'
+        }
+        onVolumeChange={media.onVolumeChange}
+        onToggleMute={media.onToggleMute}
+      />
+
+      <div className="stage-actions">
+        <span className="status-pill">
+          <span className={`status-dot ${sharing ? 'live' : ''}`} />
+          {sharing ? 'Ao vivo' : 'Sala pronta'}
+        </span>
+        {!sharing ? (
+          support.preferCamera || !support.canShareScreen ? (
+            <>
+              <button className="btn btn-primary" type="button" onClick={onCamera}>
+                Usar câmera
+              </button>
+              {support.canShareScreen && (
+                <button className="btn btn-secondary" type="button" onClick={onShare}>
+                  Compartilhar tela
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button className="btn btn-primary" type="button" onClick={onShare}>
+                Iniciar compartilhamento
+              </button>
+              <button className="btn btn-secondary" type="button" onClick={onCamera}>
+                Usar câmera
+              </button>
+            </>
+          )
+        ) : (
+          <button className="btn btn-secondary" type="button" onClick={onStopShare}>
+            Parar transmissão
+          </button>
+        )}
+        <button className="btn btn-danger" type="button" onClick={onEnd}>
+          Encerrar sala
+        </button>
+      </div>
+      {support.tip && !sharing && !error && (
+        <div className="info-banner">{support.tip}</div>
+      )}
+      {!support.preferCamera && support.canShareScreen && !sharing && !error && (
+        <div className="info-banner">
+          Para o som da live chegar nos espectadores, no Chrome marque a opção
+          “Compartilhar áudio da aba” (evita o som do PC inteiro).
+        </div>
+      )}
+      {error && <div className="error-banner">{error}</div>}
+    </section>
+  )
+}
+
+function ViewerRoom({
+  roomCode,
+  status,
+  remoteStream,
+  error,
+  onLeave,
+}: {
+  roomCode: string
+  status: string
+  remoteStream: MediaStream | null
+  error: string | null
+  onLeave: () => void
+}) {
+  const watching = status === 'watching'
+  const media = useMediaMonitor(true)
+
+  const hasRemoteAudio =
+    !!remoteStream &&
+    remoteStream.getAudioTracks().some((track) => track.readyState === 'live')
+
+  return (
+    <section className="stage">
+      <header className="stage-header">
+        <div className="stage-title">
+          <strong>Assistindo a sala {roomCode}</strong>
+          <span>{watching ? 'Recebendo a tela' : 'Aguardando o compartilhamento…'}</span>
+        </div>
+        <button className="btn btn-ghost" type="button" onClick={onLeave}>
+          Sair
+        </button>
+      </header>
+
+      <VideoSurface
+        stream={remoteStream}
+        volume={media.volume}
+        muted={media.muted}
+        videoRef={media.videoRef}
+        frameRef={media.frameRef}
+        isFullscreen={media.isFullscreen}
+        onToggleFullscreen={media.toggleFullscreen}
+        relayRoom={roomCode}
+        emptyTitle="Aguardando a tela"
+        emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
+      />
+
+      <MediaControls
+        volume={media.volume}
+        muted={media.muted}
+        disabled={!watching && !remoteStream}
+        hasStreamAudio={watching ? hasRemoteAudio : undefined}
+        audioHint="Sem áudio nesta live (o anfitrião precisa compartilhar a aba com áudio da aba)."
+        onVolumeChange={media.onVolumeChange}
+        onToggleMute={media.onToggleMute}
+      />
+
+      <div className="stage-actions">
+        <span className="status-pill">
+          <span className={`status-dot ${watching ? 'live' : ''}`} />
+          {watching ? 'Conectado' : 'Na sala'}
+        </span>
+      </div>
+      {error && <div className="error-banner">{error}</div>}
+    </section>
+  )
+}
+
+export default function LumeApp() {
+  const [mode, setMode] = useState<Mode>('home')
+  const [homeError, setHomeError] = useState<string | null>(null)
+  const [me, setMe] = useState<Me | null>(null)
+  const [pending, startTransition] = useTransition()
+  const autoJoined = useRef(false)
+
+  const host = useHostSession()
+  const viewer = useViewerSession()
+
+  useEffect(() => {
+    void apiJson<Me>('/api/me').then((result) => {
+      if (result.ok) setMe(result.data)
+    })
+  }, [])
+
+  const goHome = () => {
+    host.endSession()
+    viewer.leave()
+    setHomeError(null)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('sala')
+    window.history.replaceState({}, '', url.pathname)
+    startTransition(() => setMode('home'))
+  }
+
+  const startHost = async () => {
+    setHomeError(null)
+    try {
+      await host.start()
+      startTransition(() => setMode('host'))
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
+      setHomeError(
+        !raw || raw === 'peer_error'
+          ? 'Não foi possível criar a sala agora. Tente de novo.'
+          : raw,
+      )
+    }
+  }
+
+  const joinRoom = async (code: string) => {
+    setHomeError(null)
+    try {
+      await viewer.join(code)
+      const url = new URL(window.location.href)
+      url.searchParams.set('sala', code)
+      window.history.replaceState({}, '', url)
+      startTransition(() => setMode('viewer'))
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
+      setHomeError(
+        !raw || raw === 'peer_error'
+          ? 'Sala não encontrada ou indisponível. Confira o código.'
+          : raw,
+      )
+    }
+  }
+
+  useEffect(() => {
+    if (autoJoined.current) return
+    const sala = readSalaFromUrl()
+    if (!sala) return
+    autoJoined.current = true
+    void joinRoom(sala)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const busy =
+    pending ||
+    host.status === 'connecting' ||
+    viewer.status === 'connecting'
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <BrandMark />
+        <div className="topbar-actions">
+          <ThemeToggle />
+          <div className="topbar-meta">
+            {mode === 'home' ? 'Compartilhamento por link' : 'Sessão ativa'}
+          </div>
+        </div>
+      </header>
+
+      {mode === 'home' && (
+        <Home
+          onHost={startHost}
+          onJoin={joinRoom}
+          busy={busy}
+          error={homeError}
+          me={me}
+        />
+      )}
+
+      {mode === 'host' && host.roomCode && (
+        <HostRoom
+          roomCode={host.roomCode}
+          status={host.status}
+          viewerCount={host.viewerCount}
+          localStream={host.localStream}
+          error={host.error}
+          onShare={() => void host.startSharing()}
+          onCamera={() => void host.startCamera()}
+          onStopShare={host.stopSharing}
+          onEnd={goHome}
+        />
+      )}
+
+      {mode === 'viewer' && viewer.roomCode && (
+        <ViewerRoom
+          roomCode={viewer.roomCode}
+          status={viewer.status}
+          remoteStream={viewer.remoteStream}
+          error={viewer.error}
+          onLeave={goHome}
+        />
+      )}
+    </div>
+  )
+}
