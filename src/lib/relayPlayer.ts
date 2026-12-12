@@ -5,7 +5,15 @@ function base64ToBuffer(value: string): ArrayBuffer {
   return bytes.buffer
 }
 
-/** Plays the HTTPS relay when direct WebRTC video never arrives. */
+function base64ToBlob(value: string, mime: string): Blob {
+  const buffer = base64ToBuffer(value)
+  return new Blob([buffer], { type: mime || 'image/jpeg' })
+}
+
+/**
+ * HTTPS relay player.
+ * Prefers image frames (works on iOS). Falls back to WebM MSE when available.
+ */
 export function startRelayPlayer(
   video: HTMLVideoElement,
   roomCode: string,
@@ -15,68 +23,186 @@ export function startRelayPlayer(
   let timer: number | null = null
   let sessionId = ''
   let after = -1
+  let objectStream: MediaStream | null = null
+  let useImgFallback = false
+  let painting = false
+  let pendingBlob: Blob | null = null
+  let fetchBusy = false
   let mediaSource: MediaSource | null = null
   let sourceBuffer: SourceBuffer | null = null
   let objectUrl: string | null = null
-  let fatal = false
-  let waitingForInit = false
+  let mode: 'image' | 'webm' | null = null
   const queue: ArrayBuffer[] = []
-  let mime = 'video/webm;codecs=vp8,opus'
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d', { alpha: false })
 
-  const flush = () => {
+  const ensureStream = () => {
+    if (objectStream || useImgFallback) return
+    try {
+      if (typeof canvas.captureStream !== 'function') {
+        useImgFallback = true
+        return
+      }
+      objectStream = canvas.captureStream(8)
+      video.srcObject = objectStream
+      video.removeAttribute('src')
+      void video.play().catch(() => undefined)
+    } catch {
+      useImgFallback = true
+    }
+  }
+
+  const paintImage = () => {
+    if (stopped || painting || !pendingBlob || !ctx) return
+    const blob = pendingBlob
+    pendingBlob = null
+    painting = true
+
+    const done = () => {
+      painting = false
+      paintImage()
+    }
+
+    const draw = (bitmap: ImageBitmap) => {
+      if (stopped) {
+        bitmap.close()
+        done()
+        return
+      }
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+      }
+      try {
+        ctx.drawImage(bitmap, 0, 0)
+      } catch {
+        bitmap.close()
+        done()
+        return
+      }
+      bitmap.close()
+      ensureStream()
+      video.dataset.lumeRelay = '1'
+      if (video.paused) void video.play().catch(() => undefined)
+      done()
+    }
+
+    if (typeof createImageBitmap === 'function') {
+      void createImageBitmap(blob).then(draw).catch(() => {
+        const url = URL.createObjectURL(blob)
+        const img = new Image()
+        img.onload = () => {
+          URL.revokeObjectURL(url)
+          if (stopped) {
+            done()
+            return
+          }
+          if (canvas.width !== img.width || canvas.height !== img.height) {
+            canvas.width = img.width
+            canvas.height = img.height
+          }
+          try {
+            ctx.drawImage(img, 0, 0)
+          } catch {
+            done()
+            return
+          }
+          ensureStream()
+          video.dataset.lumeRelay = '1'
+          if (useImgFallback) video.poster = url
+          if (video.paused) void video.play().catch(() => undefined)
+          done()
+        }
+        img.onerror = () => {
+          URL.revokeObjectURL(url)
+          done()
+        }
+        img.src = url
+      })
+      return
+    }
+
+    const url = URL.createObjectURL(blob)
+    const img = new Image()
+    img.onload = () => {
+      if (stopped) {
+        URL.revokeObjectURL(url)
+        done()
+        return
+      }
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width
+        canvas.height = img.height
+      }
+      try {
+        ctx.drawImage(img, 0, 0)
+      } catch {
+        URL.revokeObjectURL(url)
+        done()
+        return
+      }
+      ensureStream()
+      video.dataset.lumeRelay = '1'
+      if (useImgFallback) video.poster = url
+      else URL.revokeObjectURL(url)
+      if (video.paused) void video.play().catch(() => undefined)
+      done()
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      done()
+    }
+    img.src = url
+  }
+
+  const flushWebm = () => {
     if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return
     const next = queue.shift()
     if (!next) return
     try {
       sourceBuffer.appendBuffer(next)
     } catch {
-      // Init/cluster mismatch — rebuild from the start of the session.
-      fatal = true
-      waitingForInit = true
       queue.length = 0
       after = -1
       sessionId = ''
+      mode = null
     }
   }
 
-  const reset = (nextMime: string) => {
-    mime = nextMime || mime
+  const resetWebm = (mime: string) => {
+    if (typeof MediaSource === 'undefined') return false
     sourceBuffer = null
     queue.length = 0
-    fatal = false
     if (objectUrl) URL.revokeObjectURL(objectUrl)
     mediaSource = new MediaSource()
     objectUrl = URL.createObjectURL(mediaSource)
     video.srcObject = null
     video.src = objectUrl
     video.load()
+    let ok = false
     mediaSource.addEventListener('sourceopen', () => {
       if (!mediaSource || mediaSource.readyState !== 'open') return
-      const candidates = [
-        mime,
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp8',
-        'video/webm',
-      ]
-      for (const type of candidates) {
+      for (const type of [mime, 'video/webm;codecs=vp8,opus', 'video/webm']) {
         if (!MediaSource.isTypeSupported(type)) continue
         try {
           sourceBuffer = mediaSource.addSourceBuffer(type)
           sourceBuffer.mode = 'sequence'
-          sourceBuffer.addEventListener('updateend', flush)
-          flush()
+          sourceBuffer.addEventListener('updateend', flushWebm)
+          flushWebm()
+          ok = true
           return
         } catch {
-          // Try the next supported container.
+          // try next
         }
       }
     })
     void video.play().catch(() => undefined)
+    return ok
   }
 
   const tick = async () => {
-    if (stopped || !isActive()) return
-    if (typeof MediaSource === 'undefined') return
+    if (stopped || !isActive() || fetchBusy) return
+    fetchBusy = true
     try {
       const relayTicket =
         typeof sessionStorage === 'undefined'
@@ -91,11 +217,11 @@ export function startRelayPlayer(
         body: JSON.stringify({
           code: roomCode,
           relayTicket,
-          // Always restart from init after a fatal append or session gap.
-          sessionId: fatal || waitingForInit ? '' : sessionId,
-          after: fatal || waitingForInit ? -1 : after,
+          sessionId,
+          after,
         }),
       })
+
       if (response.status === 401 || response.status === 403) {
         try {
           const joined = await fetch('/api/rooms/join', {
@@ -111,7 +237,7 @@ export function startRelayPlayer(
             }
           }
         } catch {
-          // Retry on the next tick.
+          // retry
         }
         return
       }
@@ -122,49 +248,63 @@ export function startRelayPlayer(
         mime: string
         chunks: { seq: number; payload: string }[]
       }
-      if (!data.sessionId) return
-      // Init not ready yet — keep polling without advancing.
-      if (data.chunks.length === 0) return
+      if (!data.sessionId || data.chunks.length === 0) return
 
-      const hasInit = data.chunks.some((chunk) => chunk.seq === 0)
-      const newSession = data.sessionId !== sessionId || fatal || waitingForInit
-
-      if (newSession) {
-        if (!hasInit) {
-          // Late join before host uploaded seq 0 — wait.
-          waitingForInit = true
-          return
+      const isImage = data.mime.startsWith('image/')
+      if (isImage) {
+        mode = 'image'
+        if (data.sessionId !== sessionId) {
+          sessionId = data.sessionId
+          after = -1
         }
-        sessionId = data.sessionId
-        after = -1
-        waitingForInit = false
-        reset(data.mime)
+        const latest = data.chunks[data.chunks.length - 1]
+        if (!latest || latest.seq <= after) return
+        after = latest.seq
+        pendingBlob = base64ToBlob(latest.payload, data.mime)
+        paintImage()
+        return
       }
 
+      // WebM path — skip entirely on browsers without MSE/WebM (iOS).
+      if (typeof MediaSource === 'undefined') return
+      const supportsWebm = ['video/webm;codecs=vp8,opus', 'video/webm'].some(
+        (type) => MediaSource.isTypeSupported(type),
+      )
+      if (!supportsWebm) return
+
+      if (data.sessionId !== sessionId || mode !== 'webm') {
+        const hasInit = data.chunks.some((c) => c.seq === 0)
+        if (!hasInit) return
+        sessionId = data.sessionId
+        after = -1
+        mode = 'webm'
+        resetWebm(data.mime)
+      }
       for (const chunk of data.chunks) {
         if (chunk.seq <= after) continue
         queue.push(base64ToBuffer(chunk.payload))
         after = Math.max(after, chunk.seq)
       }
-      flush()
+      flushWebm()
       if (video.paused) void video.play().catch(() => undefined)
     } catch {
-      // Keep polling; the live may start a moment later.
+      // keep polling
+    } finally {
+      fetchBusy = false
     }
   }
 
   timer = window.setInterval(() => {
     void tick()
-  }, 300)
+  }, 200)
   void tick()
 
   return () => {
     stopped = true
     if (timer !== null) window.clearInterval(timer)
+    pendingBlob = null
+    objectStream?.getTracks().forEach((t) => t.stop())
+    objectStream = null
     if (objectUrl) URL.revokeObjectURL(objectUrl)
-    if (video.src && !video.srcObject) {
-      video.removeAttribute('src')
-      video.load()
-    }
   }
 }

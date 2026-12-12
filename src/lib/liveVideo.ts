@@ -25,5 +25,7 @@ export function streamHasLiveVideo(stream: MediaStream | null): boolean {
 
 export function videoElementHasPicture(video: HTMLVideoElement | null): boolean {
   if (!video) return false
-  return video.videoWidth > 32 && video.videoHeight > 32
+  if (video.videoWidth > 32 && video.videoHeight > 32) return true
+  // Image-relay poster fallback (iOS) does not set videoWidth.
+  return video.dataset.lumeRelay === '1'
 }

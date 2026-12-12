@@ -3,8 +3,6 @@ import { sql } from './db'
 import { getActiveRoom } from './rooms'
 
 const MAX_CHUNK_CHARS = 2_000_000
-/** Keep init (seq 0) + a recent cluster window for late joiners. */
-const KEEP_RECENT = 48
 
 export async function saveRelayChunk(input: {
   stage: IdentityStage
@@ -46,30 +44,26 @@ export async function saveRelayChunk(input: {
     ],
   )
 
-  // Drop other sessions so readers always see one contiguous window.
-  await sql(
-    `delete from relay_chunks
-     where stage = $1
-       and room_code = $2
-       and session_id <> $3`,
-    [input.stage, input.roomCode, input.sessionId],
-  )
+  // Only a new session bootstrap (seq 0) may wipe other sessions.
+  // Stale MediaRecorder finals must not delete a fresher session's init/frames.
+  if (input.seq === 0) {
+    await sql(
+      `delete from relay_chunks
+       where stage = $1
+         and room_code = $2
+         and session_id <> $3`,
+      [input.stage, input.roomCode, input.sessionId],
+    )
+  }
 
-  // Keep seq 0 (WebM init) + recent clusters — late joiners need the init.
-  if (input.seq > KEEP_RECENT) {
+  if (input.mime.startsWith('image/')) {
     await sql(
       `delete from relay_chunks
        where stage = $1
          and room_code = $2
          and session_id = $3
-         and seq > 0
          and seq < $4`,
-      [
-        input.stage,
-        input.roomCode,
-        input.sessionId,
-        input.seq - KEEP_RECENT,
-      ],
+      [input.stage, input.roomCode, input.sessionId, Math.max(0, input.seq - 2)],
     )
   }
 
@@ -89,7 +83,11 @@ export async function readRelayChunks(input: {
   const room = await getActiveRoom(input.roomCode, input.stage)
   if (!room) return null
 
-  const latest = await sql<{ session_id: string; mime: string; seq: number }>(
+  const latest = await sql<{
+    session_id: string
+    mime: string
+    seq: number
+  }>(
     `select session_id, mime, seq
      from relay_chunks
      where stage = $1 and room_code = $2
@@ -102,10 +100,31 @@ export async function readRelayChunks(input: {
     return { sessionId: '', mime: '', chunks: [] }
   }
 
-  const fromStart = input.afterSession !== current.session_id
+  // Image relay: always the newest frame when newer than `after`.
+  if (current.mime.startsWith('image/')) {
+    if (
+      input.afterSession === current.session_id &&
+      input.afterSeq >= current.seq
+    ) {
+      return { sessionId: current.session_id, mime: current.mime, chunks: [] }
+    }
+    const frame = await sql<{ seq: number; payload: string }>(
+      `select seq, payload
+       from relay_chunks
+       where stage = $1 and room_code = $2 and session_id = $3
+       order by seq desc
+       limit 1`,
+      [input.stage, input.roomCode, current.session_id],
+    )
+    return {
+      sessionId: current.session_id,
+      mime: current.mime,
+      chunks: frame,
+    }
+  }
 
+  const fromStart = input.afterSession !== current.session_id
   if (fromStart) {
-    // Always lead with the WebM init segment (seq 0), then recent clusters.
     const init = await sql<{ seq: number; payload: string }>(
       `select seq, payload
        from relay_chunks
@@ -114,22 +133,16 @@ export async function readRelayChunks(input: {
       [input.stage, input.roomCode, current.session_id],
     )
     if (init.length === 0) {
-      // Init not uploaded yet — tell the client to retry shortly.
       return { sessionId: current.session_id, mime: current.mime, chunks: [] }
     }
-
     const rest = await sql<{ seq: number; payload: string }>(
       `select seq, payload
        from relay_chunks
-       where stage = $1
-         and room_code = $2
-         and session_id = $3
-         and seq > 0
+       where stage = $1 and room_code = $2 and session_id = $3 and seq > 0
        order by seq asc
        limit 40`,
       [input.stage, input.roomCode, current.session_id],
     )
-
     return {
       sessionId: current.session_id,
       mime: current.mime,
@@ -146,12 +159,7 @@ export async function readRelayChunks(input: {
        and seq > $4
      order by seq asc
      limit 32`,
-    [
-      input.stage,
-      input.roomCode,
-      current.session_id,
-      input.afterSeq,
-    ],
+    [input.stage, input.roomCode, current.session_id, input.afterSeq],
   )
 
   return {
