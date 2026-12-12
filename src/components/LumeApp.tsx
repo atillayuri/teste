@@ -252,15 +252,20 @@ function VideoSurface({
     const timer = window.setInterval(() => {
       const el = ref.current
       // Prefer direct WebRTC when it actually paints frames.
-      if (videoElementHasPicture(el) && el?.srcObject) {
+      if (
+        videoElementHasPicture(el) &&
+        el?.srcObject &&
+        streamHasLiveVideo(stream) &&
+        el.srcObject === stream
+      ) {
         setRelayOn(false)
         return
       }
-      // CGNAT / BH: fall back to HTTPS relay quickly.
-      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
+      // Late joiners / CGNAT: start HTTPS relay quickly (don't wait on dead ICE).
+      if (Date.now() - started > 700 && !videoElementHasPicture(el)) {
         setRelayOn(true)
       }
-    }, 350)
+    }, 300)
     return () => window.clearInterval(timer)
   }, [relayRoom, stream, ref])
 

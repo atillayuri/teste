@@ -22,18 +22,26 @@ function blobToBase64(blob: Blob): Promise<string> {
   })
 }
 
+export type HostRelayHandle = {
+  stop: () => void
+  /** Start a fresh WebM init so a late joiner can attach MediaSource. */
+  rotate: () => void
+}
+
 /**
  * HTTPS relay for CGNAT viewers.
- * Soft-rotates every ~18s so late joiners always get a fresh WebM init
- * plus a contiguous cluster window (no MSE gaps).
+ * Soft-rotates periodically and on demand (late join) so joiners get a
+ * fresh WebM initialization segment.
  */
 export function startHostRelay(input: {
   stream: MediaStream
   code: string
   hostToken: string
-}): () => void {
+}): HostRelayHandle {
   const mime = pickMime()
-  if (!mime) return () => undefined
+  if (!mime) {
+    return { stop: () => undefined, rotate: () => undefined }
+  }
 
   let stopped = false
   let recorder: MediaRecorder | null = null
@@ -42,6 +50,7 @@ export function startHostRelay(input: {
   let rotateTimer: number | null = null
   let nudgeTimer: number | null = null
   let chain = Promise.resolve()
+  let rotating = false
 
   const upload = (blob: Blob, session: string, index: number) => {
     chain = chain.then(async () => {
@@ -63,7 +72,8 @@ export function startHostRelay(input: {
   }
 
   const startSession = () => {
-    if (stopped) return
+    if (stopped || rotating) return
+    rotating = true
     try {
       recorder?.stop()
     } catch {
@@ -94,18 +104,33 @@ export function startHostRelay(input: {
     }
 
     recorder.onerror = () => {
+      rotating = false
       if (!stopped) window.setTimeout(startSession, 700)
     }
 
     try {
+      // timeslice keeps clusters flowing; first blob carries WebM init.
       recorder.start(400)
+      // Force an early init blob so late joiners don't wait on the timeslice.
+      window.setTimeout(() => {
+        if (stopped || !recorder || recorder.state !== 'recording') return
+        try {
+          recorder.requestData()
+        } catch {
+          // ignore
+        }
+      }, 120)
     } catch {
+      rotating = false
       window.setTimeout(startSession, 700)
+      return
     }
+    rotating = false
   }
 
   startSession()
-  rotateTimer = window.setInterval(startSession, 18_000)
+  // Periodic soft-rotate as a safety net for joiners who miss on-demand rotate.
+  rotateTimer = window.setInterval(startSession, 12_000)
   nudgeTimer = window.setInterval(() => {
     if (stopped || !recorder || recorder.state !== 'recording') return
     try {
@@ -115,14 +140,20 @@ export function startHostRelay(input: {
     }
   }, 1000)
 
-  return () => {
-    stopped = true
-    if (rotateTimer !== null) window.clearInterval(rotateTimer)
-    if (nudgeTimer !== null) window.clearInterval(nudgeTimer)
-    try {
-      recorder?.stop()
-    } catch {
-      // ignore
-    }
+  return {
+    stop: () => {
+      stopped = true
+      if (rotateTimer !== null) window.clearInterval(rotateTimer)
+      if (nudgeTimer !== null) window.clearInterval(nudgeTimer)
+      try {
+        recorder?.stop()
+      } catch {
+        // ignore
+      }
+    },
+    rotate: () => {
+      if (stopped) return
+      startSession()
+    },
   }
 }
