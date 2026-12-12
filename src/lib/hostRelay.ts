@@ -1,14 +1,3 @@
-function pickMime(): string | null {
-  if (typeof MediaRecorder === 'undefined') return null
-  const types = [
-    'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp8',
-    'video/webm',
-    'video/mp4',
-  ]
-  return types.find((type) => MediaRecorder.isTypeSupported(type)) ?? null
-}
-
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
@@ -23,27 +12,36 @@ function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /**
- * HTTPS relay for CGNAT viewers.
- * Soft-rotates every ~18s so late joiners always get a fresh WebM init
- * plus a contiguous cluster window (no MSE gaps).
+ * HTTPS JPEG frame relay for CGNAT / no-TURN viewers.
+ * MediaRecorder→MSE WebM is unreliable across browsers; JPEG works everywhere.
  */
 export function startHostRelay(input: {
   stream: MediaStream
   code: string
   hostToken: string
 }): () => void {
-  const mime = pickMime()
-  if (!mime) return () => undefined
-
   let stopped = false
-  let recorder: MediaRecorder | null = null
-  let sessionId = ''
   let seq = 0
-  let rotateTimer: number | null = null
-  let nudgeTimer: number | null = null
   let chain = Promise.resolve()
+  let timer: number | null = null
+  let inFlight = false
 
-  const upload = (blob: Blob, session: string, index: number) => {
+  const sessionId =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `s${Date.now()}`
+
+  const video = document.createElement('video')
+  video.muted = true
+  video.playsInline = true
+  video.autoplay = true
+  video.srcObject = input.stream
+  void video.play().catch(() => undefined)
+
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d', { alpha: false })
+
+  const upload = (blob: Blob, index: number) => {
     chain = chain.then(async () => {
       if (stopped || blob.size === 0) return
       const chunk = await blobToBase64(blob)
@@ -53,76 +51,57 @@ export function startHostRelay(input: {
         body: JSON.stringify({
           code: input.code,
           hostToken: input.hostToken,
-          sessionId: session,
+          sessionId,
           seq: index,
-          mime,
+          mime: 'image/jpeg',
           chunk,
         }),
       }).catch(() => undefined)
     })
   }
 
-  const startSession = () => {
-    if (stopped) return
-    try {
-      recorder?.stop()
-    } catch {
-      // Previous recorder may already be inactive.
-    }
+  const capture = () => {
+    if (stopped || !ctx || inFlight) return
+    if (video.readyState < 2 || video.videoWidth < 2) return
 
-    sessionId =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID()
-        : `s${Date.now()}`
-    seq = 0
-    const session = sessionId
-
-    try {
-      recorder = new MediaRecorder(input.stream, {
-        mimeType: mime,
-        videoBitsPerSecond: 1_200_000,
-      })
-    } catch {
-      recorder = new MediaRecorder(input.stream)
-    }
-
-    recorder.ondataavailable = (event) => {
-      if (stopped || event.data.size === 0) return
-      const index = seq
-      seq += 1
-      upload(event.data, session, index)
-    }
-
-    recorder.onerror = () => {
-      if (!stopped) window.setTimeout(startSession, 700)
+    const maxW = 1280
+    const scale =
+      video.videoWidth > maxW ? maxW / video.videoWidth : 1
+    const width = Math.max(2, Math.round(video.videoWidth * scale))
+    const height = Math.max(2, Math.round(video.videoHeight * scale))
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width
+      canvas.height = height
     }
 
     try {
-      recorder.start(400)
+      ctx.drawImage(video, 0, 0, width, height)
     } catch {
-      window.setTimeout(startSession, 700)
+      return
     }
+
+    inFlight = true
+    const index = seq
+    seq += 1
+    canvas.toBlob(
+      (blob) => {
+        inFlight = false
+        if (!blob || stopped) return
+        upload(blob, index)
+      },
+      'image/jpeg',
+      0.72,
+    )
   }
 
-  startSession()
-  rotateTimer = window.setInterval(startSession, 18_000)
-  nudgeTimer = window.setInterval(() => {
-    if (stopped || !recorder || recorder.state !== 'recording') return
-    try {
-      recorder.requestData()
-    } catch {
-      // ignore
-    }
-  }, 1000)
+  // ~2.5 fps keeps us under the upload rate limit while staying watchable.
+  timer = window.setInterval(capture, 400)
+  capture()
 
   return () => {
     stopped = true
-    if (rotateTimer !== null) window.clearInterval(rotateTimer)
-    if (nudgeTimer !== null) window.clearInterval(nudgeTimer)
-    try {
-      recorder?.stop()
-    } catch {
-      // ignore
-    }
+    if (timer !== null) window.clearInterval(timer)
+    video.srcObject = null
+    video.removeAttribute('src')
   }
 }

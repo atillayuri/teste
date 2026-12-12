@@ -251,16 +251,20 @@ function VideoSurface({
     const started = Date.now()
     const timer = window.setInterval(() => {
       const el = ref.current
-      // Prefer direct WebRTC when it actually paints frames.
-      if (videoElementHasPicture(el) && el?.srcObject) {
+      // Prefer direct WebRTC when it actually paints frames from a peer stream.
+      if (
+        videoElementHasPicture(el) &&
+        el?.srcObject &&
+        streamHasLiveVideo(stream)
+      ) {
         setRelayOn(false)
         return
       }
-      // CGNAT / BH: fall back to HTTPS relay quickly.
-      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
+      // CGNAT / BH: fall back to HTTPS JPEG relay quickly.
+      if (Date.now() - started > 900 && !videoElementHasPicture(el)) {
         setRelayOn(true)
       }
-    }, 350)
+    }, 300)
     return () => window.clearInterval(timer)
   }, [relayRoom, stream, ref])
 
@@ -634,8 +638,29 @@ function ViewerRoom({
   error: string | null
   onLeave: () => void
 }) {
-  const watching = status === 'watching'
   const media = useMediaMonitor(true)
+  const [relayPicture, setRelayPicture] = useState(false)
+  const watching = status === 'watching' || relayPicture
+
+  useEffect(() => {
+    const el = media.videoRef.current
+    if (!el) {
+      setRelayPicture(false)
+      return
+    }
+    const refresh = () => {
+      setRelayPicture(videoElementHasPicture(el))
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 700)
+    el.addEventListener('playing', refresh)
+    el.addEventListener('loadeddata', refresh)
+    return () => {
+      window.clearInterval(timer)
+      el.removeEventListener('playing', refresh)
+      el.removeEventListener('loadeddata', refresh)
+    }
+  }, [media.videoRef, remoteStream, roomCode])
 
   const hasRemoteAudio =
     !!remoteStream &&
