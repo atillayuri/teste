@@ -22,7 +22,11 @@ function blobToBase64(blob: Blob): Promise<string> {
   })
 }
 
-/** Records the live stream and uploads short HTTPS chunks for CGNAT viewers. */
+/**
+ * HTTPS relay for CGNAT viewers.
+ * Soft-rotates every ~18s so late joiners always get a fresh WebM init
+ * plus a contiguous cluster window (no MSE gaps).
+ */
 export function startHostRelay(input: {
   stream: MediaStream
   code: string
@@ -36,6 +40,7 @@ export function startHostRelay(input: {
   let sessionId = ''
   let seq = 0
   let rotateTimer: number | null = null
+  let nudgeTimer: number | null = null
   let chain = Promise.resolve()
 
   const upload = (blob: Blob, session: string, index: number) => {
@@ -64,12 +69,14 @@ export function startHostRelay(input: {
     } catch {
       // Previous recorder may already be inactive.
     }
+
     sessionId =
       typeof crypto !== 'undefined' && 'randomUUID' in crypto
         ? crypto.randomUUID()
         : `s${Date.now()}`
     seq = 0
     const session = sessionId
+
     try {
       recorder = new MediaRecorder(input.stream, {
         mimeType: mime,
@@ -78,20 +85,40 @@ export function startHostRelay(input: {
     } catch {
       recorder = new MediaRecorder(input.stream)
     }
+
     recorder.ondataavailable = (event) => {
+      if (stopped || event.data.size === 0) return
       const index = seq
       seq += 1
       upload(event.data, session, index)
     }
-    recorder.start(350)
+
+    recorder.onerror = () => {
+      if (!stopped) window.setTimeout(startSession, 700)
+    }
+
+    try {
+      recorder.start(400)
+    } catch {
+      window.setTimeout(startSession, 700)
+    }
   }
 
   startSession()
-  rotateTimer = window.setInterval(startSession, 6000)
+  rotateTimer = window.setInterval(startSession, 18_000)
+  nudgeTimer = window.setInterval(() => {
+    if (stopped || !recorder || recorder.state !== 'recording') return
+    try {
+      recorder.requestData()
+    } catch {
+      // ignore
+    }
+  }, 1000)
 
   return () => {
     stopped = true
     if (rotateTimer !== null) window.clearInterval(rotateTimer)
+    if (nudgeTimer !== null) window.clearInterval(nudgeTimer)
     try {
       recorder?.stop()
     } catch {

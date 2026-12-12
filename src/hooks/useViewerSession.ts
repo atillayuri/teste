@@ -24,8 +24,7 @@ type ViewerSession = {
 }
 
 function joinErrorMessage(_status: number, error: string): string {
-  if (error === 'room_not_found') return 'Sala não encontrada. Confira o código.'
-  if (error === 'host_offline') {
+  if (error === 'host_offline' || error === 'room_not_found') {
     return 'Anfitrião reconectando. Entrando de novo em instantes…'
   }
   if (error === 'rate_limited') {
@@ -326,8 +325,15 @@ export function useViewerSession(): ViewerSession {
 
         peer.on('error', (err) => {
           if (disposedRef.current) return
-          if (err.type === 'peer-unavailable') {
-            setError('Anfitrião offline. Aguarde e tente de novo.')
+          // Soft failures: keep the session alive so HTTPS relay can still play.
+          if (
+            err.type === 'peer-unavailable' ||
+            err.type === 'network' ||
+            err.type === 'server-error' ||
+            err.type === 'socket-error' ||
+            err.type === 'socket-closed'
+          ) {
+            setError('Conexão direta instável. Tentando rota alternativa…')
             setStatus('waiting')
             clearRetry()
             retryTimerRef.current = window.setTimeout(() => {
@@ -342,6 +348,7 @@ export function useViewerSession(): ViewerSession {
                 )
               })()
             }, 2500)
+            resolve()
             return
           }
           const message = 'Não foi possível conectar à transmissão.'
