@@ -4,6 +4,7 @@ import { apiJson } from '../lib/clientRoom'
 import { streamHasLiveVideo } from '../lib/liveVideo'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
+import { writeSession } from '../lib/safeStorage'
 
 const POLL_MS = 4_000
 
@@ -130,7 +131,7 @@ export function useViewerSession(): ViewerSession {
       return null
     }
     if (joined.data.relayTicket) {
-      sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
+      writeSession(`lume-relay-${code}`, joined.data.relayTicket)
     }
     sessionRef.current = {
       peerId: joined.data.peerId,
@@ -286,7 +287,7 @@ export function useViewerSession(): ViewerSession {
       }
 
       if (joined.data.relayTicket) {
-        sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
+        writeSession(`lume-relay-${code}`, joined.data.relayTicket)
       }
       sessionRef.current = {
         peerId: joined.data.peerId,
