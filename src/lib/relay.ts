@@ -44,11 +44,13 @@ export async function saveRelayChunk(input: {
     ],
   )
 
+  // Keep only the current soft-rotated session so late joiners always get
+  // a contiguous init+clusters window with no MediaSource gaps.
   await sql(
     `delete from relay_chunks
      where stage = $1
        and room_code = $2
-       and (session_id <> $3 or created_at < now() - interval '45 seconds')`,
+       and session_id <> $3`,
     [input.stage, input.roomCode, input.sessionId],
   )
   return true
@@ -89,7 +91,7 @@ export async function readRelayChunks(input: {
        and session_id = $3
        and seq > $4
      order by seq asc
-     limit 24`,
+     limit 32`,
     [
       input.stage,
       input.roomCode,

@@ -232,7 +232,7 @@ function VideoSurface({
     el.addEventListener('resize', refresh)
     el.addEventListener('playing', refresh)
     el.addEventListener('timeupdate', refresh)
-    const timer = window.setInterval(refresh, 1000)
+    const timer = window.setInterval(refresh, 700)
     return () => {
       el.removeEventListener('loadedmetadata', refresh)
       el.removeEventListener('loadeddata', refresh)
@@ -241,7 +241,7 @@ function VideoSurface({
       el.removeEventListener('timeupdate', refresh)
       window.clearInterval(timer)
     }
-  }, [stream, ref])
+  }, [stream, ref, relayOn])
 
   useEffect(() => {
     if (!relayRoom) {
@@ -251,14 +251,16 @@ function VideoSurface({
     const started = Date.now()
     const timer = window.setInterval(() => {
       const el = ref.current
+      // Prefer direct WebRTC when it actually paints frames.
       if (videoElementHasPicture(el) && el?.srcObject) {
         setRelayOn(false)
         return
       }
-      if (Date.now() - started > 3500 && !videoElementHasPicture(el)) {
+      // CGNAT / BH: fall back to HTTPS relay quickly.
+      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
         setRelayOn(true)
       }
-    }, 500)
+    }, 350)
     return () => window.clearInterval(timer)
   }, [relayRoom, stream, ref])
 
