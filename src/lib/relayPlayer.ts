@@ -2,7 +2,7 @@ import { readSession, writeSession } from './safeStorage'
 
 /**
  * Plays the HTTPS JPEG relay when direct WebRTC video never arrives.
- * Draws frames onto a canvas and feeds video.srcObject via captureStream.
+ * Coalesces decode work so slow networks don't stack stuttering paints.
  */
 export function startRelayPlayer(
   video: HTMLVideoElement,
@@ -15,6 +15,9 @@ export function startRelayPlayer(
   let after = -1
   let objectStream: MediaStream | null = null
   let useImgFallback = false
+  let painting = false
+  let pendingPayload: string | null = null
+  let tickInFlight = false
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { alpha: false })
 
@@ -25,7 +28,8 @@ export function startRelayPlayer(
         useImgFallback = true
         return
       }
-      objectStream = canvas.captureStream(8)
+      // Match host cadence (~3 fps) — higher fps with sparse frames looks stuttery.
+      objectStream = canvas.captureStream(4)
       video.srcObject = objectStream
       video.removeAttribute('src')
       void video.play().catch(() => undefined)
@@ -34,13 +38,19 @@ export function startRelayPlayer(
     }
   }
 
-  const paint = (base64: string) => {
-    if (!ctx) return
-    // Reject clearly non-jpeg payloads before touching the DOM.
-    if (!/^[A-Za-z0-9+/=\s]+$/.test(base64.slice(0, 64))) return
+  const paintNext = () => {
+    if (stopped || painting || !pendingPayload || !ctx) return
+    const base64 = pendingPayload
+    pendingPayload = null
+    if (!/^[A-Za-z0-9+/=\s]+$/.test(base64.slice(0, 64))) {
+      paintNext()
+      return
+    }
 
+    painting = true
     const img = new Image()
     img.onload = () => {
+      painting = false
       if (stopped) return
       if (canvas.width !== img.width || canvas.height !== img.height) {
         canvas.width = img.width
@@ -49,21 +59,27 @@ export function startRelayPlayer(
       try {
         ctx.drawImage(img, 0, 0)
       } catch {
+        paintNext()
         return
       }
       ensureStream()
       if (useImgFallback) {
-        // Last resort: show the frame as the video poster so the UI still updates.
         video.poster = `data:image/jpeg;base64,${base64}`
       }
       if (video.paused) void video.play().catch(() => undefined)
+      // Paint only the newest frame that arrived while decoding.
+      paintNext()
     }
-    img.onerror = () => undefined
+    img.onerror = () => {
+      painting = false
+      paintNext()
+    }
     img.src = `data:image/jpeg;base64,${base64}`
   }
 
   const tick = async () => {
-    if (stopped || !isActive()) return
+    if (stopped || !isActive() || tickInFlight) return
+    tickInFlight = true
     try {
       const relayTicket = readSession(`lume-relay-${roomCode}`) ?? ''
       if (!relayTicket) return
@@ -113,28 +129,29 @@ export function startRelayPlayer(
         after = -1
       }
 
-      // Prefer the newest frame in this batch.
       const latest = data.chunks[data.chunks.length - 1]
       if (!latest || latest.seq <= after) return
       after = latest.seq
-      paint(latest.payload)
+      pendingPayload = latest.payload
+      paintNext()
     } catch {
       // Keep polling.
+    } finally {
+      tickInFlight = false
     }
   }
 
   timer = window.setInterval(() => {
     void tick()
-  }, 350)
+  }, 280)
   void tick()
 
   return () => {
     stopped = true
     if (timer !== null) window.clearInterval(timer)
+    pendingPayload = null
     objectStream?.getTracks().forEach((track) => track.stop())
     objectStream = null
-    if (video.srcObject) {
-      video.srcObject = null
-    }
+    // Leave video.srcObject alone if a newer player will take over.
   }
 }
