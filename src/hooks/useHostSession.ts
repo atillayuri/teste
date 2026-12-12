@@ -122,10 +122,37 @@ export function useHostSession(): HostSession {
       const peer = peerRef.current
       if (!peer || peer.destroyed || !peer.open) return
 
+      const stream = outboundStream()
       const existing = callsRef.current.get(viewerPeerId)
-      existing?.close()
 
-      const call = peer.call(viewerPeerId, outboundStream())
+      // Prefer replaceTrack so we don't tear down ICE (avoids drop/reconnect stutter).
+      if (existing?.open && existing.peerConnection) {
+        try {
+          const senders = existing.peerConnection.getSenders()
+          const videoTrack = stream.getVideoTracks()[0] ?? null
+          const audioTrack = stream.getAudioTracks()[0] ?? null
+          let replaced = false
+          for (const sender of senders) {
+            if (sender.track?.kind === 'video' && videoTrack) {
+              void sender.replaceTrack(videoTrack)
+              replaced = true
+            }
+            if (sender.track?.kind === 'audio' && audioTrack) {
+              void sender.replaceTrack(audioTrack)
+              replaced = true
+            }
+          }
+          if (replaced) {
+            attachCallHandlers(existing)
+            return
+          }
+        } catch {
+          // Fall through to a fresh call.
+        }
+      }
+
+      existing?.close()
+      const call = peer.call(viewerPeerId, stream)
       callsRef.current.set(viewerPeerId, call)
       attachCallHandlers(call)
     },
