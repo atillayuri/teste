@@ -1,8 +1,7 @@
 import { readSession, writeSession } from './safeStorage'
 
 /**
- * Plays the HTTPS JPEG relay when direct WebRTC video never arrives.
- * Keeps the last good frame on screen; never stacks decode work.
+ * Plays the HTTPS image relay (WebP/JPEG binary) when WebRTC video never arrives.
  */
 export function startRelayPlayer(
   video: HTMLVideoElement,
@@ -16,8 +15,8 @@ export function startRelayPlayer(
   let objectStream: MediaStream | null = null
   let useImgFallback = false
   let painting = false
-  let pendingPayload: string | null = null
-  let fetchGen = 0
+  let pendingBlob: Blob | null = null
+  let fetchBusy = false
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { alpha: false })
 
@@ -28,7 +27,7 @@ export function startRelayPlayer(
         useImgFallback = true
         return
       }
-      objectStream = canvas.captureStream(6)
+      objectStream = canvas.captureStream(8)
       video.srcObject = objectStream
       video.removeAttribute('src')
       void video.play().catch(() => undefined)
@@ -38,19 +37,84 @@ export function startRelayPlayer(
   }
 
   const paintNext = () => {
-    if (stopped || painting || !pendingPayload || !ctx) return
-    const base64 = pendingPayload
-    pendingPayload = null
-    if (!/^[A-Za-z0-9+/=\s]+$/.test(base64.slice(0, 64))) {
+    if (stopped || painting || !pendingBlob || !ctx) return
+    const blob = pendingBlob
+    pendingBlob = null
+    painting = true
+
+    const finish = () => {
+      painting = false
       paintNext()
+    }
+
+    const drawBitmap = (bitmap: ImageBitmap) => {
+      if (stopped) {
+        bitmap.close()
+        finish()
+        return
+      }
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+      }
+      try {
+        ctx.drawImage(bitmap, 0, 0)
+      } catch {
+        bitmap.close()
+        finish()
+        return
+      }
+      bitmap.close()
+      ensureStream()
+      if (video.paused) void video.play().catch(() => undefined)
+      finish()
+    }
+
+    if (typeof createImageBitmap === 'function') {
+      void createImageBitmap(blob)
+        .then(drawBitmap)
+        .catch(() => {
+          // Fall back to Image element.
+          const url = URL.createObjectURL(blob)
+          const img = new Image()
+          img.onload = () => {
+            URL.revokeObjectURL(url)
+            if (stopped) {
+              finish()
+              return
+            }
+            if (canvas.width !== img.width || canvas.height !== img.height) {
+              canvas.width = img.width
+              canvas.height = img.height
+            }
+            try {
+              ctx.drawImage(img, 0, 0)
+            } catch {
+              finish()
+              return
+            }
+            ensureStream()
+            if (useImgFallback) video.poster = url
+            if (video.paused) void video.play().catch(() => undefined)
+            finish()
+          }
+          img.onerror = () => {
+            URL.revokeObjectURL(url)
+            finish()
+          }
+          img.src = url
+        })
       return
     }
 
-    painting = true
+    const url = URL.createObjectURL(blob)
     const img = new Image()
     img.onload = () => {
-      painting = false
-      if (stopped) return
+      if (stopped) {
+        URL.revokeObjectURL(url)
+        finish()
+        return
+      }
       if (canvas.width !== img.width || canvas.height !== img.height) {
         canvas.width = img.width
         canvas.height = img.height
@@ -58,108 +122,107 @@ export function startRelayPlayer(
       try {
         ctx.drawImage(img, 0, 0)
       } catch {
-        paintNext()
+        URL.revokeObjectURL(url)
+        finish()
         return
       }
       ensureStream()
       if (useImgFallback) {
-        video.poster = `data:image/jpeg;base64,${base64}`
+        video.poster = url
+      } else {
+        URL.revokeObjectURL(url)
       }
       if (video.paused) void video.play().catch(() => undefined)
-      paintNext()
+      finish()
     }
     img.onerror = () => {
-      painting = false
-      paintNext()
+      URL.revokeObjectURL(url)
+      finish()
     }
-    img.src = `data:image/jpeg;base64,${base64}`
+    img.src = url
+  }
+
+  const refreshTicket = async () => {
+    try {
+      const joined = await fetch('/api/rooms/join', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({ code: roomCode }),
+      })
+      if (joined.ok) {
+        const payload = (await joined.json()) as { relayTicket?: string }
+        if (payload.relayTicket) {
+          writeSession(`lume-relay-${roomCode}`, payload.relayTicket)
+        }
+      }
+    } catch {
+      // next tick
+    }
   }
 
   const tick = async () => {
-    if (stopped || !isActive()) return
-    const gen = ++fetchGen
+    if (stopped || !isActive() || fetchBusy) return
+    fetchBusy = true
     try {
       const relayTicket = readSession(`lume-relay-${roomCode}`) ?? ''
       if (!relayTicket) return
 
+      const params = new URLSearchParams({
+        code: roomCode,
+        ticket: relayTicket,
+        session: sessionId,
+        after: String(after),
+      })
       const controller = new AbortController()
-      const timeout = window.setTimeout(() => controller.abort(), 4_000)
-
+      const timeout = window.setTimeout(() => controller.abort(), 3_500)
       let response: Response
       try {
-        response = await fetch('/api/rooms/relay', {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+        response = await fetch(`/api/rooms/relay/frame?${params}`, {
+          method: 'GET',
           cache: 'no-store',
           signal: controller.signal,
-          body: JSON.stringify({
-            code: roomCode,
-            relayTicket,
-            sessionId,
-            after,
-          }),
         })
       } finally {
         window.clearTimeout(timeout)
       }
 
-      // A newer tick already started — ignore this response.
-      if (gen !== fetchGen || stopped) return
-
       if (response.status === 401 || response.status === 403) {
-        try {
-          const joined = await fetch('/api/rooms/join', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            cache: 'no-store',
-            body: JSON.stringify({ code: roomCode }),
-          })
-          if (joined.ok) {
-            const payload = (await joined.json()) as { relayTicket?: string }
-            if (payload.relayTicket) {
-              writeSession(`lume-relay-${roomCode}`, payload.relayTicket)
-            }
-          }
-        } catch {
-          // Retry next tick.
-        }
+        await refreshTicket()
+        return
+      }
+      if (response.status === 204) {
+        const nextSession = response.headers.get('x-lume-session')
+        if (nextSession) sessionId = nextSession
         return
       }
       if (!response.ok) return
 
-      const data = (await response.json()) as {
-        sessionId: string
-        mime: string
-        chunks: { seq: number; payload: string }[]
-      }
-      if (gen !== fetchGen || stopped) return
-      if (!data.sessionId || data.chunks.length === 0) return
+      const nextSession = response.headers.get('x-lume-session') ?? sessionId
+      const nextSeq = Number(response.headers.get('x-lume-seq') ?? after)
+      const blob = await response.blob()
+      if (blob.size === 0) return
 
-      if (data.sessionId !== sessionId) {
-        sessionId = data.sessionId
-        after = -1
-      }
-
-      const latest = data.chunks[data.chunks.length - 1]
-      if (!latest || latest.seq <= after) return
-      after = latest.seq
-      pendingPayload = latest.payload
+      sessionId = nextSession
+      if (Number.isFinite(nextSeq)) after = nextSeq
+      pendingBlob = blob
       paintNext()
     } catch {
-      // Timeout / network — keep last frame visible and poll again.
+      // Keep last frame; poll again.
+    } finally {
+      fetchBusy = false
     }
   }
 
   timer = window.setInterval(() => {
     void tick()
-  }, 320)
+  }, 180)
   void tick()
 
   return () => {
     stopped = true
-    fetchGen += 1
     if (timer !== null) window.clearInterval(timer)
-    pendingPayload = null
+    pendingBlob = null
     objectStream?.getTracks().forEach((track) => track.stop())
     objectStream = null
   }

@@ -1,22 +1,23 @@
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = String(reader.result ?? '')
-      const comma = result.indexOf(',')
-      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+function pickImageMime(): { mime: string; quality: number } {
+  if (typeof document !== 'undefined') {
+    try {
+      const canvas = document.createElement('canvas')
+      canvas.width = 2
+      canvas.height = 2
+      if (canvas.toDataURL('image/webp').startsWith('data:image/webp')) {
+        // WebP ~30% smaller than JPEG at similar visual quality.
+        return { mime: 'image/webp', quality: 0.82 }
+      }
+    } catch {
+      // Fall through to JPEG.
     }
-    reader.onerror = () => reject(reader.error)
-    reader.readAsDataURL(blob)
-  })
+  }
+  return { mime: 'image/jpeg', quality: 0.78 }
 }
 
 /**
- * HTTPS JPEG frame relay for CGNAT / no-TURN viewers.
- *
- * PR #5 serialized uploads (one at a time) so a slow POST froze the live
- * at ~1 frame per RTT. We now keep capturing, allow a couple of in-flight
- * uploads, and always prefer the newest blob so the viewer keeps moving.
+ * HTTPS image-frame relay for CGNAT / no-TURN viewers.
+ * Binary WebP/JPEG uploads + single-row DB upsert keep quality high without freeze.
  */
 export function startHostRelay(input: {
   stream: MediaStream
@@ -29,7 +30,8 @@ export function startHostRelay(input: {
   let encoding = false
   let pendingBlob: Blob | null = null
   let inFlightUploads = 0
-  const MAX_IN_FLIGHT = 2
+  const MAX_IN_FLIGHT = 3
+  const { mime, quality } = pickImageMime()
 
   const sessionId =
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -61,19 +63,18 @@ export function startHostRelay(input: {
 
     void (async () => {
       try {
-        const chunk = await blobToBase64(blob)
         if (stopped) return
-        await fetch('/api/rooms/relay', {
+        await fetch('/api/rooms/relay/frame', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            code: input.code,
-            hostToken: input.hostToken,
-            sessionId,
-            seq: index,
-            mime: 'image/jpeg',
-            chunk,
-          }),
+          headers: {
+            'content-type': mime,
+            'x-lume-code': input.code,
+            'x-lume-host-token': input.hostToken,
+            'x-lume-session': sessionId,
+            'x-lume-seq': String(index),
+            'x-lume-mime': mime,
+          },
+          body: blob,
         }).catch(() => undefined)
       } finally {
         inFlightUploads = Math.max(0, inFlightUploads - 1)
@@ -86,8 +87,8 @@ export function startHostRelay(input: {
     if (stopped || !ctx || encoding) return
     if (video.readyState < 2 || video.videoWidth < 2) return
 
-    // Compact frames so production DB POSTs finish before the next tick.
-    const maxW = 720
+    // Good visual quality — transport is binary + upsert, not heavily compressed mush.
+    const maxW = 1280
     const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1
     const width = Math.max(2, Math.round(video.videoWidth * scale))
     const height = Math.max(2, Math.round(video.videoHeight * scale))
@@ -110,13 +111,13 @@ export function startHostRelay(input: {
         pendingBlob = blob
         pump()
       },
-      'image/jpeg',
-      0.5,
+      mime,
+      quality,
     )
   }
 
-  // ~2.5 fps — same cadence that felt stable before the serialize regression.
-  timer = window.setInterval(capture, 400)
+  // ~5 fps — binary frames + concurrent uploads stay fluid at this cadence.
+  timer = window.setInterval(capture, 200)
   capture()
 
   return () => {
