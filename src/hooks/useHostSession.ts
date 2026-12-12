@@ -5,11 +5,15 @@ import {
   captureDisplayStream,
   DisplayCaptureError,
   preferNativeVideoTrack,
-  unlockSenderNativeResolution,
 } from '../lib/displayCapture'
 import { startHostRelay } from '../lib/hostRelay'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
+import {
+  installDiscordCodecHooks,
+  preferDiscordVideoCodecs,
+  tuneScreenShareSender,
+} from '../lib/webrtcCodecs'
 
 const HEARTBEAT_MS = 12_000
 
@@ -100,6 +104,10 @@ export function useHostSession(): HostSession {
   }, [clearHeartbeat, sendHeartbeat])
 
   const attachCallHandlers = useCallback((call: MediaConnection) => {
+    // Discord-style: VP8/VP9 first on the PeerConnection (primary path).
+    installDiscordCodecHooks(call.peerConnection)
+    preferDiscordVideoCodecs(call.peerConnection)
+
     call.on('close', () => {
       callsRef.current.delete(call.peer)
     })
@@ -110,7 +118,7 @@ export function useHostSession(): HostSession {
     const unlock = () => {
       const senders = call.peerConnection?.getSenders?.() ?? []
       for (const sender of senders) {
-        void unlockSenderNativeResolution(sender)
+        void tuneScreenShareSender(sender)
       }
     }
     unlock()
@@ -127,6 +135,7 @@ export function useHostSession(): HostSession {
 
       const call = peer.call(viewerPeerId, outboundStream())
       callsRef.current.set(viewerPeerId, call)
+      // Hooks before negotiation settles — PeerJS createOffer is async.
       attachCallHandlers(call)
     },
     [attachCallHandlers, outboundStream],
