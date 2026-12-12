@@ -7,7 +7,7 @@ import {
   preferNativeVideoTrack,
   unlockSenderNativeResolution,
 } from '../lib/displayCapture'
-import { startHostRelay, type HostRelayHandle } from '../lib/hostRelay'
+import { startHostRelay } from '../lib/hostRelay'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
 
@@ -55,7 +55,7 @@ export function useHostSession(): HostSession {
   const rebuildTimerRef = useRef<number | null>(null)
   const peerIdRef = useRef<string | null>(null)
   const openPeerRef = useRef<() => Promise<string>>(async () => '')
-  const relayRef = useRef<HostRelayHandle | null>(null)
+  const stopRelayRef = useRef<(() => void) | null>(null)
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(viewersRef.current.size)
@@ -133,8 +133,8 @@ export function useHostSession(): HostSession {
   )
 
   const cleanupStream = useCallback(() => {
-    relayRef.current?.stop()
-    relayRef.current = null
+    stopRelayRef.current?.()
+    stopRelayRef.current = null
     streamRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current = null
     setLocalStream(null)
@@ -192,17 +192,7 @@ export function useHostSession(): HostSession {
       viewersRef.current.set(conn.peer, conn)
       syncViewerCount()
       conn.send({ type: 'join-accepted' })
-      // Late joiners need a fresh WebM init — rotate relay before/with media push.
-      if (streamRef.current) {
-        relayRef.current?.rotate()
-        conn.send({ type: 'share-started' })
-      }
       pushMediaToViewer(conn.peer)
-      // Second push shortly after — PeerJS sometimes drops the first call for late peers.
-      window.setTimeout(() => {
-        if (disposedRef.current || !viewersRef.current.has(conn.peer)) return
-        pushMediaToViewer(conn.peer)
-      }, 800)
     },
     [pushMediaToViewer, syncViewerCount],
   )
@@ -405,11 +395,11 @@ export function useHostSession(): HostSession {
       streamRef.current = stream
       setLocalStream(stream)
       setStatus('sharing')
-      relayRef.current?.stop()
+      stopRelayRef.current?.()
       const code = roomCodeRef.current
       const hostToken = hostTokenRef.current
       if (code && hostToken) {
-        relayRef.current = startHostRelay({ stream, code, hostToken })
+        stopRelayRef.current = startHostRelay({ stream, code, hostToken })
       }
 
       for (const viewerId of viewersRef.current.keys()) {

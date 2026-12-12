@@ -168,12 +168,10 @@ export function useViewerSession(): ViewerSession {
         }
         if (data?.type === 'join-accepted') {
           clearRetry()
-          // Nudge sooner for late joiners — host also pushes on accept.
           retryTimerRef.current = window.setTimeout(() => {
             if (disposedRef.current || !connRef.current?.open) return
-            if (hasLiveVideoRef.current) return
             connRef.current.send({ type: 'request-media' })
-          }, 900)
+          }, 2500)
         }
         if (data?.type === 'share-started') {
           setStatus('waiting')
