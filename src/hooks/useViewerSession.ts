@@ -4,6 +4,10 @@ import { apiJson } from '../lib/clientRoom'
 import { streamHasLiveVideo } from '../lib/liveVideo'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
+import {
+  installDiscordCodecHooks,
+  preferDiscordVideoCodecs,
+} from '../lib/webrtcCodecs'
 
 const POLL_MS = 4_000
 
@@ -315,7 +319,11 @@ export function useViewerSession(): ViewerSession {
           if (!localPlaceholderRef.current) {
             localPlaceholderRef.current = createPlaceholderStream()
           }
+          // Prefer VP8/VP9 before answering (Discord-style WebRTC path).
+          installDiscordCodecHooks(call.peerConnection)
+          preferDiscordVideoCodecs(call.peerConnection)
           call.answer(localPlaceholderRef.current)
+          preferDiscordVideoCodecs(call.peerConnection)
           call.on('stream', (stream) => {
             if (disposedRef.current) return
             applyRemoteStream(stream)

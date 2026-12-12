@@ -251,13 +251,13 @@ function VideoSurface({
     const started = Date.now()
     const timer = window.setInterval(() => {
       const el = ref.current
-      // Prefer direct WebRTC when it actually paints frames.
+      // Prefer direct WebRTC (Discord-style) when it paints frames.
       if (videoElementHasPicture(el) && el?.srcObject) {
         setRelayOn(false)
         return
       }
-      // CGNAT / BH: fall back to HTTPS relay quickly.
-      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
+      // Last resort: HTTPS WebM relay only after WebRTC has had time to connect.
+      if (Date.now() - started > 4000 && !videoElementHasPicture(el)) {
         setRelayOn(true)
       }
     }, 350)
