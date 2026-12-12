@@ -19,6 +19,7 @@ export function startRelayPlayer(
   let sourceBuffer: SourceBuffer | null = null
   let objectUrl: string | null = null
   let fatal = false
+  let waitingForInit = false
   const queue: ArrayBuffer[] = []
   let mime = 'video/webm;codecs=vp8,opus'
 
@@ -31,6 +32,7 @@ export function startRelayPlayer(
     } catch {
       // Init/cluster mismatch — rebuild from the start of the session.
       fatal = true
+      waitingForInit = true
       queue.length = 0
       after = -1
       sessionId = ''
@@ -89,12 +91,12 @@ export function startRelayPlayer(
         body: JSON.stringify({
           code: roomCode,
           relayTicket,
-          sessionId: fatal ? '' : sessionId,
-          after: fatal ? -1 : after,
+          // Always restart from init after a fatal append or session gap.
+          sessionId: fatal || waitingForInit ? '' : sessionId,
+          after: fatal || waitingForInit ? -1 : after,
         }),
       })
       if (response.status === 401 || response.status === 403) {
-        // Ticket expired — mint a fresh one via join without leaving the room.
         try {
           const joined = await fetch('/api/rooms/join', {
             method: 'POST',
@@ -120,11 +122,22 @@ export function startRelayPlayer(
         mime: string
         chunks: { seq: number; payload: string }[]
       }
-      if (!data.sessionId || data.chunks.length === 0) return
+      if (!data.sessionId) return
+      // Init not ready yet — keep polling without advancing.
+      if (data.chunks.length === 0) return
 
-      if (data.sessionId !== sessionId || fatal) {
+      const hasInit = data.chunks.some((chunk) => chunk.seq === 0)
+      const newSession = data.sessionId !== sessionId || fatal || waitingForInit
+
+      if (newSession) {
+        if (!hasInit) {
+          // Late join before host uploaded seq 0 — wait.
+          waitingForInit = true
+          return
+        }
         sessionId = data.sessionId
         after = -1
+        waitingForInit = false
         reset(data.mime)
       }
 
@@ -142,7 +155,7 @@ export function startRelayPlayer(
 
   timer = window.setInterval(() => {
     void tick()
-  }, 350)
+  }, 300)
   void tick()
 
   return () => {
