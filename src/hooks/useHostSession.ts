@@ -12,6 +12,7 @@ import { resolvePeerOptions } from '../lib/peerConfig'
 import {
   installDiscordCodecHooks,
   preferDiscordVideoCodecs,
+  replaceOutboundTracks,
   tuneScreenShareSender,
 } from '../lib/webrtcCodecs'
 
@@ -104,7 +105,7 @@ export function useHostSession(): HostSession {
   }, [clearHeartbeat, sendHeartbeat])
 
   const attachCallHandlers = useCallback((call: MediaConnection) => {
-    // Discord-style: VP8/VP9 first on the PeerConnection (primary path).
+    // Discord-style: VP8/VP9 first on video transceivers only.
     installDiscordCodecHooks(call.peerConnection)
     preferDiscordVideoCodecs(call.peerConnection)
 
@@ -115,8 +116,20 @@ export function useHostSession(): HostSession {
       callsRef.current.delete(call.peer)
     })
 
+    let tuned = false
     const unlock = () => {
-      const senders = call.peerConnection?.getSenders?.() ?? []
+      const pc = call.peerConnection
+      if (!pc) return
+      // Tune once when connected — repeated setParameters mid-stream can blank frames.
+      if (pc.connectionState === 'connected' && tuned) return
+      if (pc.connectionState === 'connected') tuned = true
+      if (
+        pc.connectionState !== 'connected' &&
+        pc.connectionState !== 'connecting'
+      ) {
+        return
+      }
+      const senders = pc.getSenders?.() ?? []
       for (const sender of senders) {
         void tuneScreenShareSender(sender)
       }
@@ -130,12 +143,30 @@ export function useHostSession(): HostSession {
       const peer = peerRef.current
       if (!peer || peer.destroyed || !peer.open) return
 
+      const stream = outboundStream()
       const existing = callsRef.current.get(viewerPeerId)
-      existing?.close()
+      const pc = existing?.peerConnection
+      const state = pc?.connectionState
+      // Reuse the live call: closing + re-calling makes the viewer flash black.
+      if (
+        existing &&
+        pc &&
+        (state === 'connected' || state === 'connecting')
+      ) {
+        void replaceOutboundTracks(pc, stream).then((ok) => {
+          if (ok) return
+          existing.close()
+          callsRef.current.delete(viewerPeerId)
+          const call = peer.call(viewerPeerId, stream)
+          callsRef.current.set(viewerPeerId, call)
+          attachCallHandlers(call)
+        })
+        return
+      }
 
-      const call = peer.call(viewerPeerId, outboundStream())
+      existing?.close()
+      const call = peer.call(viewerPeerId, stream)
       callsRef.current.set(viewerPeerId, call)
-      // Hooks before negotiation settles — PeerJS createOffer is async.
       attachCallHandlers(call)
     },
     [attachCallHandlers, outboundStream],
