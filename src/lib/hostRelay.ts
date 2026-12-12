@@ -13,7 +13,10 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 /**
  * HTTPS JPEG frame relay for CGNAT / no-TURN viewers.
- * Drops queued uploads so the viewer always gets the freshest frame.
+ *
+ * PR #5 serialized uploads (one at a time) so a slow POST froze the live
+ * at ~1 frame per RTT. We now keep capturing, allow a couple of in-flight
+ * uploads, and always prefer the newest blob so the viewer keeps moving.
  */
 export function startHostRelay(input: {
   stream: MediaStream
@@ -23,9 +26,10 @@ export function startHostRelay(input: {
   let stopped = false
   let seq = 0
   let timer: number | null = null
-  let inFlight = false
+  let encoding = false
   let pendingBlob: Blob | null = null
-  let uploading = false
+  let inFlightUploads = 0
+  const MAX_IN_FLIGHT = 2
 
   const sessionId =
     typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -42,17 +46,21 @@ export function startHostRelay(input: {
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { alpha: false })
 
-  const flushUpload = () => {
-    if (stopped || uploading || !pendingBlob) return
+  const pump = () => {
+    if (stopped || inFlightUploads >= MAX_IN_FLIGHT || !pendingBlob) return
     const blob = pendingBlob
     pendingBlob = null
+    if (blob.size === 0) {
+      pump()
+      return
+    }
+
     const index = seq
     seq += 1
-    uploading = true
+    inFlightUploads += 1
 
     void (async () => {
       try {
-        if (blob.size === 0) return
         const chunk = await blobToBase64(blob)
         if (stopped) return
         await fetch('/api/rooms/relay', {
@@ -68,19 +76,18 @@ export function startHostRelay(input: {
           }),
         }).catch(() => undefined)
       } finally {
-        uploading = false
-        // Upload only the newest frame waiting after this one.
-        if (pendingBlob) flushUpload()
+        inFlightUploads = Math.max(0, inFlightUploads - 1)
+        pump()
       }
     })()
   }
 
   const capture = () => {
-    if (stopped || !ctx || inFlight) return
+    if (stopped || !ctx || encoding) return
     if (video.readyState < 2 || video.videoWidth < 2) return
 
-    // Smaller frames = less upload lag on mobile networks.
-    const maxW = 960
+    // Compact frames so production DB POSTs finish before the next tick.
+    const maxW = 720
     const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1
     const width = Math.max(2, Math.round(video.videoWidth * scale))
     const height = Math.max(2, Math.round(video.videoHeight * scale))
@@ -95,21 +102,21 @@ export function startHostRelay(input: {
       return
     }
 
-    inFlight = true
+    encoding = true
     canvas.toBlob(
       (blob) => {
-        inFlight = false
+        encoding = false
         if (!blob || stopped) return
         pendingBlob = blob
-        flushUpload()
+        pump()
       },
       'image/jpeg',
-      0.58,
+      0.5,
     )
   }
 
-  // ~3.3 fps under the 240/min upload budget.
-  timer = window.setInterval(capture, 300)
+  // ~2.5 fps — same cadence that felt stable before the serialize regression.
+  timer = window.setInterval(capture, 400)
   capture()
 
   return () => {

@@ -2,7 +2,7 @@ import { readSession, writeSession } from './safeStorage'
 
 /**
  * Plays the HTTPS JPEG relay when direct WebRTC video never arrives.
- * Coalesces decode work so slow networks don't stack stuttering paints.
+ * Keeps the last good frame on screen; never stacks decode work.
  */
 export function startRelayPlayer(
   video: HTMLVideoElement,
@@ -17,7 +17,7 @@ export function startRelayPlayer(
   let useImgFallback = false
   let painting = false
   let pendingPayload: string | null = null
-  let tickInFlight = false
+  let fetchGen = 0
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d', { alpha: false })
 
@@ -28,8 +28,7 @@ export function startRelayPlayer(
         useImgFallback = true
         return
       }
-      // Match host cadence (~3 fps) — higher fps with sparse frames looks stuttery.
-      objectStream = canvas.captureStream(4)
+      objectStream = canvas.captureStream(6)
       video.srcObject = objectStream
       video.removeAttribute('src')
       void video.play().catch(() => undefined)
@@ -67,7 +66,6 @@ export function startRelayPlayer(
         video.poster = `data:image/jpeg;base64,${base64}`
       }
       if (video.paused) void video.play().catch(() => undefined)
-      // Paint only the newest frame that arrived while decoding.
       paintNext()
     }
     img.onerror = () => {
@@ -78,23 +76,35 @@ export function startRelayPlayer(
   }
 
   const tick = async () => {
-    if (stopped || !isActive() || tickInFlight) return
-    tickInFlight = true
+    if (stopped || !isActive()) return
+    const gen = ++fetchGen
     try {
       const relayTicket = readSession(`lume-relay-${roomCode}`) ?? ''
       if (!relayTicket) return
 
-      const response = await fetch('/api/rooms/relay', {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify({
-          code: roomCode,
-          relayTicket,
-          sessionId,
-          after,
-        }),
-      })
+      const controller = new AbortController()
+      const timeout = window.setTimeout(() => controller.abort(), 4_000)
+
+      let response: Response
+      try {
+        response = await fetch('/api/rooms/relay', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          cache: 'no-store',
+          signal: controller.signal,
+          body: JSON.stringify({
+            code: roomCode,
+            relayTicket,
+            sessionId,
+            after,
+          }),
+        })
+      } finally {
+        window.clearTimeout(timeout)
+      }
+
+      // A newer tick already started — ignore this response.
+      if (gen !== fetchGen || stopped) return
 
       if (response.status === 401 || response.status === 403) {
         try {
@@ -122,6 +132,7 @@ export function startRelayPlayer(
         mime: string
         chunks: { seq: number; payload: string }[]
       }
+      if (gen !== fetchGen || stopped) return
       if (!data.sessionId || data.chunks.length === 0) return
 
       if (data.sessionId !== sessionId) {
@@ -135,23 +146,21 @@ export function startRelayPlayer(
       pendingPayload = latest.payload
       paintNext()
     } catch {
-      // Keep polling.
-    } finally {
-      tickInFlight = false
+      // Timeout / network — keep last frame visible and poll again.
     }
   }
 
   timer = window.setInterval(() => {
     void tick()
-  }, 280)
+  }, 320)
   void tick()
 
   return () => {
     stopped = true
+    fetchGen += 1
     if (timer !== null) window.clearInterval(timer)
     pendingPayload = null
     objectStream?.getTracks().forEach((track) => track.stop())
     objectStream = null
-    // Leave video.srcObject alone if a newer player will take over.
   }
 }
