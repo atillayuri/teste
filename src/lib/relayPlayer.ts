@@ -1,11 +1,7 @@
-function base64ToBuffer(value: string): ArrayBuffer {
-  const binary = atob(value)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
-  return bytes.buffer
-}
-
-/** Plays the HTTPS relay when direct WebRTC video never arrives. */
+/**
+ * Plays the HTTPS JPEG relay when direct WebRTC video never arrives.
+ * Draws frames onto a canvas and feeds video.srcObject via captureStream.
+ */
 export function startRelayPlayer(
   video: HTMLVideoElement,
   roomCode: string,
@@ -15,66 +11,37 @@ export function startRelayPlayer(
   let timer: number | null = null
   let sessionId = ''
   let after = -1
-  let mediaSource: MediaSource | null = null
-  let sourceBuffer: SourceBuffer | null = null
-  let objectUrl: string | null = null
-  let fatal = false
-  const queue: ArrayBuffer[] = []
-  let mime = 'video/webm;codecs=vp8,opus'
+  let objectStream: MediaStream | null = null
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d', { alpha: false })
 
-  const flush = () => {
-    if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return
-    const next = queue.shift()
-    if (!next) return
-    try {
-      sourceBuffer.appendBuffer(next)
-    } catch {
-      // Init/cluster mismatch — rebuild from the start of the session.
-      fatal = true
-      queue.length = 0
-      after = -1
-      sessionId = ''
-    }
+  const ensureStream = () => {
+    if (objectStream) return
+    objectStream = canvas.captureStream(8)
+    video.srcObject = objectStream
+    video.removeAttribute('src')
+    void video.play().catch(() => undefined)
   }
 
-  const reset = (nextMime: string) => {
-    mime = nextMime || mime
-    sourceBuffer = null
-    queue.length = 0
-    fatal = false
-    if (objectUrl) URL.revokeObjectURL(objectUrl)
-    mediaSource = new MediaSource()
-    objectUrl = URL.createObjectURL(mediaSource)
-    video.srcObject = null
-    video.src = objectUrl
-    video.load()
-    mediaSource.addEventListener('sourceopen', () => {
-      if (!mediaSource || mediaSource.readyState !== 'open') return
-      const candidates = [
-        mime,
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp8',
-        'video/webm',
-      ]
-      for (const type of candidates) {
-        if (!MediaSource.isTypeSupported(type)) continue
-        try {
-          sourceBuffer = mediaSource.addSourceBuffer(type)
-          sourceBuffer.mode = 'sequence'
-          sourceBuffer.addEventListener('updateend', flush)
-          flush()
-          return
-        } catch {
-          // Try the next supported container.
-        }
+  const paint = (base64: string) => {
+    if (!ctx) return
+    const img = new Image()
+    img.onload = () => {
+      if (stopped) return
+      if (canvas.width !== img.width || canvas.height !== img.height) {
+        canvas.width = img.width
+        canvas.height = img.height
       }
-    })
-    void video.play().catch(() => undefined)
+      ctx.drawImage(img, 0, 0)
+      ensureStream()
+      if (video.paused) void video.play().catch(() => undefined)
+    }
+    img.onerror = () => undefined
+    img.src = `data:image/jpeg;base64,${base64}`
   }
 
   const tick = async () => {
     if (stopped || !isActive()) return
-    if (typeof MediaSource === 'undefined') return
     try {
       const relayTicket =
         typeof sessionStorage === 'undefined'
@@ -89,12 +56,12 @@ export function startRelayPlayer(
         body: JSON.stringify({
           code: roomCode,
           relayTicket,
-          sessionId: fatal ? '' : sessionId,
-          after: fatal ? -1 : after,
+          sessionId,
+          after,
         }),
       })
+
       if (response.status === 401 || response.status === 403) {
-        // Ticket expired — mint a fresh one via join without leaving the room.
         try {
           const joined = await fetch('/api/rooms/join', {
             method: 'POST',
@@ -109,7 +76,7 @@ export function startRelayPlayer(
             }
           }
         } catch {
-          // Retry on the next tick.
+          // Retry next tick.
         }
         return
       }
@@ -122,21 +89,18 @@ export function startRelayPlayer(
       }
       if (!data.sessionId || data.chunks.length === 0) return
 
-      if (data.sessionId !== sessionId || fatal) {
+      if (data.sessionId !== sessionId) {
         sessionId = data.sessionId
         after = -1
-        reset(data.mime)
       }
 
-      for (const chunk of data.chunks) {
-        if (chunk.seq <= after) continue
-        queue.push(base64ToBuffer(chunk.payload))
-        after = Math.max(after, chunk.seq)
-      }
-      flush()
-      if (video.paused) void video.play().catch(() => undefined)
+      // Prefer the newest frame in this batch.
+      const latest = data.chunks[data.chunks.length - 1]
+      if (!latest || latest.seq <= after) return
+      after = latest.seq
+      paint(latest.payload)
     } catch {
-      // Keep polling; the live may start a moment later.
+      // Keep polling.
     }
   }
 
@@ -148,10 +112,10 @@ export function startRelayPlayer(
   return () => {
     stopped = true
     if (timer !== null) window.clearInterval(timer)
-    if (objectUrl) URL.revokeObjectURL(objectUrl)
-    if (video.src && !video.srcObject) {
-      video.removeAttribute('src')
-      video.load()
+    objectStream?.getTracks().forEach((track) => track.stop())
+    objectStream = null
+    if (video.srcObject) {
+      video.srcObject = null
     }
   }
 }

@@ -24,6 +24,14 @@ type RoomRow = {
 }
 
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
+  await sql(
+    `delete from relay_chunks
+     where stage = $1
+       and room_code in (
+         select code from rooms where stage = $1 and expires_at <= now()
+       )`,
+    [stage],
+  )
   await sql(`delete from rooms where stage = $1 and expires_at <= now()`, [stage])
   await sql(
     `delete from call_tokens
@@ -207,6 +215,16 @@ export async function endRoom(
      returning code`,
     [code, hostToken, stage],
   )
+  if (rows.length > 0) {
+    await sql(
+      `delete from relay_chunks where stage = $1 and room_code = $2`,
+      [stage, code],
+    )
+    await sql(
+      `delete from call_tokens where stage = $1 and room_code = $2`,
+      [stage, code],
+    )
+  }
   return rows.length > 0
 }
 
