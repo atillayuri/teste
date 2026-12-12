@@ -1,8 +1,11 @@
-import { readSession, writeSession } from './safeStorage'
+function base64ToBuffer(value: string): ArrayBuffer {
+  const binary = atob(value)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+  return bytes.buffer
+}
 
-/**
- * Plays the HTTPS image relay (WebP/JPEG binary) when WebRTC video never arrives.
- */
+/** Plays the HTTPS relay when direct WebRTC video never arrives. */
 export function startRelayPlayer(
   video: HTMLVideoElement,
   roomCode: string,
@@ -12,218 +15,143 @@ export function startRelayPlayer(
   let timer: number | null = null
   let sessionId = ''
   let after = -1
-  let objectStream: MediaStream | null = null
-  let useImgFallback = false
-  let painting = false
-  let pendingBlob: Blob | null = null
-  let fetchBusy = false
-  const canvas = document.createElement('canvas')
-  const ctx = canvas.getContext('2d', { alpha: false })
+  let mediaSource: MediaSource | null = null
+  let sourceBuffer: SourceBuffer | null = null
+  let objectUrl: string | null = null
+  let fatal = false
+  const queue: ArrayBuffer[] = []
+  let mime = 'video/webm;codecs=vp8,opus'
 
-  const ensureStream = () => {
-    if (objectStream || useImgFallback) return
+  const flush = () => {
+    if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return
+    const next = queue.shift()
+    if (!next) return
     try {
-      if (typeof canvas.captureStream !== 'function') {
-        useImgFallback = true
-        return
-      }
-      objectStream = canvas.captureStream(8)
-      video.srcObject = objectStream
-      video.removeAttribute('src')
-      void video.play().catch(() => undefined)
+      sourceBuffer.appendBuffer(next)
     } catch {
-      useImgFallback = true
+      // Init/cluster mismatch — rebuild from the start of the session.
+      fatal = true
+      queue.length = 0
+      after = -1
+      sessionId = ''
     }
   }
 
-  const paintNext = () => {
-    if (stopped || painting || !pendingBlob || !ctx) return
-    const blob = pendingBlob
-    pendingBlob = null
-    painting = true
-
-    const finish = () => {
-      painting = false
-      paintNext()
-    }
-
-    const drawBitmap = (bitmap: ImageBitmap) => {
-      if (stopped) {
-        bitmap.close()
-        finish()
-        return
-      }
-      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-        canvas.width = bitmap.width
-        canvas.height = bitmap.height
-      }
-      try {
-        ctx.drawImage(bitmap, 0, 0)
-      } catch {
-        bitmap.close()
-        finish()
-        return
-      }
-      bitmap.close()
-      ensureStream()
-      if (video.paused) void video.play().catch(() => undefined)
-      finish()
-    }
-
-    if (typeof createImageBitmap === 'function') {
-      void createImageBitmap(blob)
-        .then(drawBitmap)
-        .catch(() => {
-          // Fall back to Image element.
-          const url = URL.createObjectURL(blob)
-          const img = new Image()
-          img.onload = () => {
-            URL.revokeObjectURL(url)
-            if (stopped) {
-              finish()
-              return
-            }
-            if (canvas.width !== img.width || canvas.height !== img.height) {
-              canvas.width = img.width
-              canvas.height = img.height
-            }
-            try {
-              ctx.drawImage(img, 0, 0)
-            } catch {
-              finish()
-              return
-            }
-            ensureStream()
-            if (useImgFallback) video.poster = url
-            if (video.paused) void video.play().catch(() => undefined)
-            finish()
-          }
-          img.onerror = () => {
-            URL.revokeObjectURL(url)
-            finish()
-          }
-          img.src = url
-        })
-      return
-    }
-
-    const url = URL.createObjectURL(blob)
-    const img = new Image()
-    img.onload = () => {
-      if (stopped) {
-        URL.revokeObjectURL(url)
-        finish()
-        return
-      }
-      if (canvas.width !== img.width || canvas.height !== img.height) {
-        canvas.width = img.width
-        canvas.height = img.height
-      }
-      try {
-        ctx.drawImage(img, 0, 0)
-      } catch {
-        URL.revokeObjectURL(url)
-        finish()
-        return
-      }
-      ensureStream()
-      if (useImgFallback) {
-        video.poster = url
-      } else {
-        URL.revokeObjectURL(url)
-      }
-      if (video.paused) void video.play().catch(() => undefined)
-      finish()
-    }
-    img.onerror = () => {
-      URL.revokeObjectURL(url)
-      finish()
-    }
-    img.src = url
-  }
-
-  const refreshTicket = async () => {
-    try {
-      const joined = await fetch('/api/rooms/join', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        cache: 'no-store',
-        body: JSON.stringify({ code: roomCode }),
-      })
-      if (joined.ok) {
-        const payload = (await joined.json()) as { relayTicket?: string }
-        if (payload.relayTicket) {
-          writeSession(`lume-relay-${roomCode}`, payload.relayTicket)
+  const reset = (nextMime: string) => {
+    mime = nextMime || mime
+    sourceBuffer = null
+    queue.length = 0
+    fatal = false
+    if (objectUrl) URL.revokeObjectURL(objectUrl)
+    mediaSource = new MediaSource()
+    objectUrl = URL.createObjectURL(mediaSource)
+    video.srcObject = null
+    video.src = objectUrl
+    video.load()
+    mediaSource.addEventListener('sourceopen', () => {
+      if (!mediaSource || mediaSource.readyState !== 'open') return
+      const candidates = [
+        mime,
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ]
+      for (const type of candidates) {
+        if (!MediaSource.isTypeSupported(type)) continue
+        try {
+          sourceBuffer = mediaSource.addSourceBuffer(type)
+          sourceBuffer.mode = 'sequence'
+          sourceBuffer.addEventListener('updateend', flush)
+          flush()
+          return
+        } catch {
+          // Try the next supported container.
         }
       }
-    } catch {
-      // next tick
-    }
+    })
+    void video.play().catch(() => undefined)
   }
 
   const tick = async () => {
-    if (stopped || !isActive() || fetchBusy) return
-    fetchBusy = true
+    if (stopped || !isActive()) return
+    if (typeof MediaSource === 'undefined') return
     try {
-      const relayTicket = readSession(`lume-relay-${roomCode}`) ?? ''
+      const relayTicket =
+        typeof sessionStorage === 'undefined'
+          ? ''
+          : (sessionStorage.getItem(`lume-relay-${roomCode}`) ?? '')
       if (!relayTicket) return
 
-      const params = new URLSearchParams({
-        code: roomCode,
-        ticket: relayTicket,
-        session: sessionId,
-        after: String(after),
+      const response = await fetch('/api/rooms/relay', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        cache: 'no-store',
+        body: JSON.stringify({
+          code: roomCode,
+          relayTicket,
+          sessionId: fatal ? '' : sessionId,
+          after: fatal ? -1 : after,
+        }),
       })
-      const controller = new AbortController()
-      const timeout = window.setTimeout(() => controller.abort(), 3_500)
-      let response: Response
-      try {
-        response = await fetch(`/api/rooms/relay/frame?${params}`, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: controller.signal,
-        })
-      } finally {
-        window.clearTimeout(timeout)
-      }
-
       if (response.status === 401 || response.status === 403) {
-        await refreshTicket()
-        return
-      }
-      if (response.status === 204) {
-        const nextSession = response.headers.get('x-lume-session')
-        if (nextSession) sessionId = nextSession
+        // Ticket expired — mint a fresh one via join without leaving the room.
+        try {
+          const joined = await fetch('/api/rooms/join', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({ code: roomCode }),
+          })
+          if (joined.ok) {
+            const payload = (await joined.json()) as { relayTicket?: string }
+            if (payload.relayTicket) {
+              sessionStorage.setItem(`lume-relay-${roomCode}`, payload.relayTicket)
+            }
+          }
+        } catch {
+          // Retry on the next tick.
+        }
         return
       }
       if (!response.ok) return
 
-      const nextSession = response.headers.get('x-lume-session') ?? sessionId
-      const nextSeq = Number(response.headers.get('x-lume-seq') ?? after)
-      const blob = await response.blob()
-      if (blob.size === 0) return
+      const data = (await response.json()) as {
+        sessionId: string
+        mime: string
+        chunks: { seq: number; payload: string }[]
+      }
+      if (!data.sessionId || data.chunks.length === 0) return
 
-      sessionId = nextSession
-      if (Number.isFinite(nextSeq)) after = nextSeq
-      pendingBlob = blob
-      paintNext()
+      if (data.sessionId !== sessionId || fatal) {
+        sessionId = data.sessionId
+        after = -1
+        reset(data.mime)
+      }
+
+      for (const chunk of data.chunks) {
+        if (chunk.seq <= after) continue
+        queue.push(base64ToBuffer(chunk.payload))
+        after = Math.max(after, chunk.seq)
+      }
+      flush()
+      if (video.paused) void video.play().catch(() => undefined)
     } catch {
-      // Keep last frame; poll again.
-    } finally {
-      fetchBusy = false
+      // Keep polling; the live may start a moment later.
     }
   }
 
   timer = window.setInterval(() => {
     void tick()
-  }, 180)
+  }, 350)
   void tick()
 
   return () => {
     stopped = true
     if (timer !== null) window.clearInterval(timer)
-    pendingBlob = null
-    objectStream?.getTracks().forEach((track) => track.stop())
-    objectStream = null
+    if (objectUrl) URL.revokeObjectURL(objectUrl)
+    if (video.src && !video.srcObject) {
+      video.removeAttribute('src')
+      video.load()
+    }
   }
 }

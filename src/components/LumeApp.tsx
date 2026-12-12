@@ -13,7 +13,6 @@ import {
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
 import {
   streamHasLiveVideo,
-  streamHasProvenLiveVideo,
   videoElementHasPicture,
 } from '../lib/liveVideo'
 import { startRelayPlayer } from '../lib/relayPlayer'
@@ -250,30 +249,16 @@ function VideoSurface({
       return
     }
     const started = Date.now()
-    let lockedToRelay = false
     const timer = window.setInterval(() => {
       const el = ref.current
-      const provenWebrtc =
-        streamHasProvenLiveVideo(stream) &&
-        el?.srcObject === stream &&
-        videoElementHasPicture(el)
-
-      // Only leave JPEG relay when WebRTC has proven, painted frames.
-      if (provenWebrtc) {
-        lockedToRelay = false
+      // Prefer direct WebRTC when it actually paints frames.
+      if (videoElementHasPicture(el) && el?.srcObject) {
         setRelayOn(false)
         return
       }
-
-      if (lockedToRelay) {
+      // CGNAT / BH: fall back to HTTPS relay quickly.
+      if (Date.now() - started > 1600 && !videoElementHasPicture(el)) {
         setRelayOn(true)
-        return
-      }
-
-      // CGNAT / BH: start HTTPS JPEG relay quickly and lock once it paints.
-      if (Date.now() - started > 600) {
-        setRelayOn(true)
-        if (videoElementHasPicture(el)) lockedToRelay = true
       }
     }, 350)
     return () => window.clearInterval(timer)
@@ -649,29 +634,8 @@ function ViewerRoom({
   error: string | null
   onLeave: () => void
 }) {
+  const watching = status === 'watching'
   const media = useMediaMonitor(true)
-  const [relayPicture, setRelayPicture] = useState(false)
-  const watching = status === 'watching' || relayPicture
-
-  useEffect(() => {
-    const el = media.videoRef.current
-    if (!el) {
-      setRelayPicture(false)
-      return
-    }
-    const refresh = () => {
-      setRelayPicture(videoElementHasPicture(el))
-    }
-    refresh()
-    const timer = window.setInterval(refresh, 700)
-    el.addEventListener('playing', refresh)
-    el.addEventListener('loadeddata', refresh)
-    return () => {
-      window.clearInterval(timer)
-      el.removeEventListener('playing', refresh)
-      el.removeEventListener('loadeddata', refresh)
-    }
-  }, [media.videoRef, remoteStream, roomCode])
 
   const hasRemoteAudio =
     !!remoteStream &&
