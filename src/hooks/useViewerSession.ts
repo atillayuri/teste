@@ -4,10 +4,8 @@ import { apiJson } from '../lib/clientRoom'
 import { streamHasLiveVideo } from '../lib/liveVideo'
 import { createPlaceholderStream } from '../lib/mediaPlaceholder'
 import { resolvePeerOptions } from '../lib/peerConfig'
-import { writeSession } from '../lib/safeStorage'
 
-const POLL_MS = 8_000
-const MAX_BACKOFF_MS = 24_000
+const POLL_MS = 4_000
 
 export type ViewerStatus =
   | 'idle'
@@ -35,10 +33,6 @@ function joinErrorMessage(_status: number, error: string): string {
   return 'Não foi possível entrar na sala.'
 }
 
-function backoffMs(attempt: number): number {
-  return Math.min(MAX_BACKOFF_MS, 2_000 * Math.pow(1.7, Math.max(0, attempt)))
-}
-
 export function useViewerSession(): ViewerSession {
   const [status, setStatus] = useState<ViewerStatus>('idle')
   const [roomCode, setRoomCode] = useState<string | null>(null)
@@ -55,8 +49,6 @@ export function useViewerSession(): ViewerSession {
   const sessionRef = useRef<{ peerId: string; callToken: string } | null>(null)
   const localPlaceholderRef = useRef<MediaStream | null>(null)
   const hasLiveVideoRef = useRef(false)
-  const reconnectAttemptRef = useRef(0)
-  const reconnectBusyRef = useRef(false)
   const connectToHostRef = useRef<
     (peer: Peer, hostPeerId: string, callToken: string) => void
   >(() => undefined)
@@ -86,8 +78,6 @@ export function useViewerSession(): ViewerSession {
     peerRef.current = null
     sessionRef.current = null
     hasLiveVideoRef.current = false
-    reconnectAttemptRef.current = 0
-    reconnectBusyRef.current = false
     localPlaceholderRef.current?.getTracks().forEach((t) => t.stop())
     localPlaceholderRef.current = null
     setRemoteStream(null)
@@ -106,30 +96,19 @@ export function useViewerSession(): ViewerSession {
     setRemoteStream(stream)
     const live = streamHasLiveVideo(stream)
     hasLiveVideoRef.current = live
-    if (live) {
-      reconnectAttemptRef.current = 0
-      setStatus('watching')
-      setError(null)
-    } else {
-      setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
-    }
+    setStatus(live ? 'watching' : 'waiting')
 
     const refresh = () => {
       const next = streamHasLiveVideo(stream)
       hasLiveVideoRef.current = next
-      // Ignore mute/unmute thrash — only promote to watching when live.
-      if (next) {
-        reconnectAttemptRef.current = 0
-        setStatus('watching')
-        setError(null)
-      }
+      setStatus(next ? 'watching' : 'waiting')
     }
 
     stream.addEventListener('addtrack', refresh)
     stream.getTracks().forEach((track) => {
       track.addEventListener('ended', refresh)
+      track.addEventListener('mute', refresh)
       track.addEventListener('unmute', refresh)
-      // Do not bind mute — ICE failures spam mute and look like drop/reconnect.
     })
   }, [])
 
@@ -146,12 +125,12 @@ export function useViewerSession(): ViewerSession {
     if (!joined.ok) {
       if (joined.error === 'host_offline' || joined.error === 'room_not_found') {
         setError('Anfitrião reconectando. Entrando de novo em instantes…')
-        setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
+        setStatus('waiting')
       }
       return null
     }
     if (joined.data.relayTicket) {
-      writeSession(`lume-relay-${code}`, joined.data.relayTicket)
+      sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
     }
     sessionRef.current = {
       peerId: joined.data.peerId,
@@ -160,61 +139,10 @@ export function useViewerSession(): ViewerSession {
     return joined.data
   }, [])
 
-  const scheduleReconnect = useCallback(
-    (reason: 'closed' | 'error' | 'poll') => {
-      if (disposedRef.current || reconnectBusyRef.current) return
-      clearRetry()
-      const delay = backoffMs(reconnectAttemptRef.current)
-      reconnectAttemptRef.current += 1
-      retryTimerRef.current = window.setTimeout(() => {
-        void (async () => {
-          if (disposedRef.current || !peerRef.current || !roomCodeRef.current) {
-            return
-          }
-          // Data channel still up and host id unchanged → leave it alone.
-          // HTTPS relay covers video when WebRTC can't punch through.
-          if (
-            reason !== 'poll' &&
-            connRef.current?.open &&
-            sessionRef.current
-          ) {
-            return
-          }
-          if (reconnectBusyRef.current) return
-          reconnectBusyRef.current = true
-          try {
-            const fresh = await refreshCallToken(roomCodeRef.current)
-            if (!fresh || disposedRef.current || !peerRef.current) return
-            connectToHostRef.current(
-              peerRef.current,
-              fresh.peerId,
-              fresh.callToken,
-            )
-          } finally {
-            reconnectBusyRef.current = false
-          }
-        })()
-      }, delay)
-    },
-    [clearRetry, refreshCallToken],
-  )
-
   const connectToHost = useCallback(
     (peer: Peer, hostPeerId: string, callToken: string) => {
-      // Keep an open data channel to the same host — avoids reconnect loops.
-      if (
-        connRef.current?.open &&
-        sessionRef.current?.peerId === hostPeerId &&
-        sessionRef.current.callToken === callToken
-      ) {
-        return
-      }
-
-      const previousConn = connRef.current
-      const previousCall = callRef.current
-      connRef.current = null
-      // Keep media call until the new data channel is accepted / new call arrives.
-      previousConn?.close()
+      connRef.current?.close()
+      callRef.current?.close()
 
       if (!localPlaceholderRef.current) {
         localPlaceholderRef.current = createPlaceholderStream()
@@ -239,36 +167,44 @@ export function useViewerSession(): ViewerSession {
           setStatus('error')
         }
         if (data?.type === 'join-accepted') {
-          reconnectAttemptRef.current = 0
           clearRetry()
-          // Soft nudge only if no media call yet — do not tear down existing ICE.
           retryTimerRef.current = window.setTimeout(() => {
             if (disposedRef.current || !connRef.current?.open) return
-            if (callRef.current?.open) return
             connRef.current.send({ type: 'request-media' })
-          }, 3_000)
+          }, 2500)
         }
         if (data?.type === 'share-started') {
-          setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
+          setStatus('waiting')
           if (conn.open) conn.send({ type: 'request-media' })
         }
       })
 
       conn.on('close', () => {
         if (disposedRef.current) return
-        if (connRef.current !== conn) return
-        setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
-        previousCall?.close()
-        if (callRef.current === previousCall) callRef.current = null
-        scheduleReconnect('closed')
+        setStatus('waiting')
+        clearRetry()
+        retryTimerRef.current = window.setTimeout(() => {
+          void (async () => {
+            if (disposedRef.current || !peerRef.current || !roomCodeRef.current) {
+              return
+            }
+            const fresh = await refreshCallToken(roomCodeRef.current)
+            if (!fresh || disposedRef.current || !peerRef.current) return
+            connectToHostRef.current(
+              peerRef.current,
+              fresh.peerId,
+              fresh.callToken,
+            )
+          })()
+        }, 2000)
       })
 
       conn.on('error', () => {
         if (disposedRef.current) return
-        setError('Conexão direta instável — mantendo o fallback…')
+        setError('A conexão com a sala caiu. Tentando de novo…')
       })
     },
-    [clearRetry, scheduleReconnect],
+    [clearRetry, refreshCallToken],
   )
 
   useEffect(() => {
@@ -280,7 +216,6 @@ export function useViewerSession(): ViewerSession {
     pollTimerRef.current = window.setInterval(() => {
       void (async () => {
         if (disposedRef.current || !roomCodeRef.current || !peerRef.current) return
-        if (reconnectBusyRef.current) return
 
         const presence = await apiJson<{
           code: string
@@ -294,42 +229,24 @@ export function useViewerSession(): ViewerSession {
 
         if (!presence.data.hostOnline || !presence.data.peerId) {
           setError('Anfitrião reconectando. Entrando de novo em instantes…')
-          setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
+          setStatus('waiting')
           return
         }
 
         const current = sessionRef.current
         const hostPeerId = presence.data.peerId
         const peerChanged = !current || current.peerId !== hostPeerId
+        const needsReconnect =
+          peerChanged || (!hasLiveVideoRef.current && !connRef.current?.open)
 
-        // Only reconnect when the host peer id changed or the data channel died.
-        // Missing WebRTC video alone is NOT a reason — JPEG relay covers that.
-        if (!peerChanged && connRef.current?.open) {
-          reconnectAttemptRef.current = 0
-          return
-        }
+        if (!needsReconnect) return
 
-        if (!peerChanged && !connRef.current?.open) {
-          scheduleReconnect('poll')
-          return
-        }
-
-        reconnectBusyRef.current = true
-        try {
-          const fresh = await refreshCallToken(roomCodeRef.current)
-          if (!fresh || disposedRef.current || !peerRef.current) return
-          reconnectAttemptRef.current = 0
-          connectToHostRef.current(
-            peerRef.current,
-            fresh.peerId,
-            fresh.callToken,
-          )
-        } finally {
-          reconnectBusyRef.current = false
-        }
+        const fresh = await refreshCallToken(roomCodeRef.current)
+        if (!fresh || disposedRef.current || !peerRef.current) return
+        connectToHostRef.current(peerRef.current, fresh.peerId, fresh.callToken)
       })()
     }, POLL_MS)
-  }, [clearPoll, refreshCallToken, scheduleReconnect])
+  }, [clearPoll, refreshCallToken])
 
   const join = useCallback(
     async (code: string) => {
@@ -343,9 +260,9 @@ export function useViewerSession(): ViewerSession {
       const joined = await apiJson<{
         code: string
         peerId: string
-        callToken: string
-        relayTicket?: string
-      }>('/api/rooms/join', {
+      callToken: string
+      relayTicket?: string
+    }>('/api/rooms/join', {
         method: 'POST',
         body: JSON.stringify({ code }),
       })
@@ -354,11 +271,12 @@ export function useViewerSession(): ViewerSession {
         if (joined.error === 'host_offline' || joined.error === 'room_not_found') {
           setError(joinErrorMessage(joined.status, joined.error))
           setStatus('waiting')
+          // Keep retrying until the host heartbeats again.
           retryTimerRef.current = window.setTimeout(() => {
             if (!disposedRef.current && roomCodeRef.current) {
               void join(roomCodeRef.current)
             }
-          }, 4_000)
+          }, 3000)
           return
         }
         const message = joinErrorMessage(joined.status, joined.error)
@@ -368,7 +286,7 @@ export function useViewerSession(): ViewerSession {
       }
 
       if (joined.data.relayTicket) {
-        writeSession(`lume-relay-${code}`, joined.data.relayTicket)
+        sessionStorage.setItem(`lume-relay-${code}`, joined.data.relayTicket)
       }
       sessionRef.current = {
         peerId: joined.data.peerId,
@@ -401,11 +319,13 @@ export function useViewerSession(): ViewerSession {
           call.on('stream', (stream) => {
             if (disposedRef.current) return
             applyRemoteStream(stream)
+            setError(null)
           })
         })
 
         peer.on('error', (err) => {
           if (disposedRef.current) return
+          // Soft failures: keep the session alive so HTTPS relay can still play.
           if (
             err.type === 'peer-unavailable' ||
             err.type === 'network' ||
@@ -413,9 +333,21 @@ export function useViewerSession(): ViewerSession {
             err.type === 'socket-error' ||
             err.type === 'socket-closed'
           ) {
-            setError('Conexão direta instável — mantendo o fallback…')
-            setStatus((prev) => (prev === 'watching' ? prev : 'waiting'))
-            scheduleReconnect('error')
+            setError('Conexão direta instável. Tentando rota alternativa…')
+            setStatus('waiting')
+            clearRetry()
+            retryTimerRef.current = window.setTimeout(() => {
+              void (async () => {
+                if (disposedRef.current || !roomCodeRef.current) return
+                const fresh = await refreshCallToken(roomCodeRef.current)
+                if (!fresh || disposedRef.current || !peerRef.current) return
+                connectToHostRef.current(
+                  peerRef.current,
+                  fresh.peerId,
+                  fresh.callToken,
+                )
+              })()
+            }, 2500)
             resolve()
             return
           }
@@ -430,8 +362,9 @@ export function useViewerSession(): ViewerSession {
     [
       applyRemoteStream,
       cleanup,
+      clearRetry,
       connectToHost,
-      scheduleReconnect,
+      refreshCallToken,
       startPolling,
     ],
   )

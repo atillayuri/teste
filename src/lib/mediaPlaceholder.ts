@@ -9,17 +9,7 @@ export function createPlaceholderStream(): MediaStream {
     ctx.fillRect(0, 0, 16, 16)
   }
 
-  let stream: MediaStream
-  try {
-    if (typeof canvas.captureStream === 'function') {
-      stream = canvas.captureStream(5)
-    } else {
-      // Very old WebKit: fabricate a muted video track via MediaStreamTrack generator if available.
-      stream = new MediaStream()
-    }
-  } catch {
-    stream = new MediaStream()
-  }
+  const stream = canvas.captureStream(5)
 
   try {
     const AudioContextCtor =
