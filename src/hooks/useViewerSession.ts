@@ -174,10 +174,17 @@ export function useViewerSession(): ViewerSession {
           clearRetry()
           retryTimerRef.current = window.setTimeout(() => {
             if (disposedRef.current || !connRef.current?.open) return
+            // Already receiving frames — don't force a re-call (causes flash).
+            if (hasLiveVideoRef.current) return
             connRef.current.send({ type: 'request-media' })
           }, 2500)
         }
         if (data?.type === 'share-started') {
+          // Host already pushed media; only nudge if we still have no live track.
+          if (hasLiveVideoRef.current) {
+            setStatus('watching')
+            return
+          }
           setStatus('waiting')
           if (conn.open) conn.send({ type: 'request-media' })
         }

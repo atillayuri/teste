@@ -251,13 +251,20 @@ function VideoSurface({
     const started = Date.now()
     const timer = window.setInterval(() => {
       const el = ref.current
-      // Prefer direct WebRTC (Discord-style) when it paints frames.
-      if (videoElementHasPicture(el) && el?.srcObject) {
+      // Keep WebRTC if the element paints OR the remote stream still has a live track.
+      if (
+        (videoElementHasPicture(el) && el?.srcObject) ||
+        streamHasLiveVideo(stream)
+      ) {
         setRelayOn(false)
         return
       }
-      // Last resort: HTTPS WebM relay only after WebRTC has had time to connect.
-      if (Date.now() - started > 4000 && !videoElementHasPicture(el)) {
+      // Last resort only: no live WebRTC track and no painted frames.
+      if (
+        Date.now() - started > 4000 &&
+        !videoElementHasPicture(el) &&
+        !streamHasLiveVideo(stream)
+      ) {
         setRelayOn(true)
       }
     }, 350)
@@ -267,8 +274,10 @@ function VideoSurface({
   useEffect(() => {
     const el = ref.current
     if (!relayOn || !relayRoom || !el) return
+    // Never clear a healthy WebRTC srcObject for relay.
+    if (streamHasLiveVideo(stream) && el.srcObject) return
     return startRelayPlayer(el, relayRoom, () => true)
-  }, [relayOn, relayRoom, ref])
+  }, [relayOn, relayRoom, ref, stream])
 
   return (
     <div

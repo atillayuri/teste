@@ -1,6 +1,7 @@
 /**
  * Discord-style WebRTC video: prefer VP9/VP8 (then AV1) over H.264.
- * Applied on RTCPeerConnection transceivers before offer/answer when possible.
+ * Only touches video transceivers — never audio — and avoids SDP munging
+ * that can break PeerJS renegotiation mid-call.
  */
 
 const VIDEO_CODEC_RANK: Record<string, number> = {
@@ -16,10 +17,17 @@ function codecRank(mimeType: string): number {
   for (const key of Object.keys(VIDEO_CODEC_RANK)) {
     if (name.startsWith(key)) return VIDEO_CODEC_RANK[key]
   }
+  // Keep RTX/RED/ULPFEC near their associated codecs (stable relative order).
+  if (name === 'RTX' || name === 'RED' || name === 'ULPFEC') return 20
   return 50
 }
 
-type VideoCodecCap = { mimeType: string; clockRate: number; channels?: number; sdpFmtpLine?: string }
+type VideoCodecCap = {
+  mimeType: string
+  clockRate: number
+  channels?: number
+  sdpFmtpLine?: string
+}
 
 function sortedVideoCodecs(): VideoCodecCap[] | null {
   const caps = RTCRtpSender.getCapabilities?.('video')
@@ -29,7 +37,16 @@ function sortedVideoCodecs(): VideoCodecCap[] | null {
   )
 }
 
-/** Prefer VP9/VP8 on every video transceiver (no-op if unsupported). */
+function isVideoTransceiver(transceiver: RTCRtpTransceiver): boolean {
+  const kind =
+    transceiver.sender?.track?.kind ?? transceiver.receiver?.track?.kind
+  if (kind === 'audio') return false
+  if (kind === 'video') return true
+  // No track yet — only treat as video if mid suggests it, else skip.
+  return false
+}
+
+/** Prefer VP9/VP8 on video transceivers only (no-op if unsupported). */
 export function preferDiscordVideoCodecs(
   pc: RTCPeerConnection | null | undefined,
 ): void {
@@ -38,92 +55,28 @@ export function preferDiscordVideoCodecs(
   if (!preferred?.length) return
 
   for (const transceiver of pc.getTransceivers()) {
-    if (transceiver.receiver?.track?.kind === 'audio') continue
-    const kind =
-      transceiver.sender?.track?.kind ??
-      transceiver.receiver?.track?.kind ??
-      transceiver.mid
-    // Apply to video senders/receivers; skip pure audio.
-    if (kind === 'audio') continue
+    if (!isVideoTransceiver(transceiver)) continue
     try {
       if (typeof transceiver.setCodecPreferences === 'function') {
         transceiver.setCodecPreferences(preferred)
       }
     } catch {
-      // Browser may reject unknown codecs; negotiation still proceeds.
+      // Browser may reject; negotiation still proceeds with defaults.
     }
   }
 }
 
 /**
- * Hook createOffer/createAnswer so codec prefs stick even when PeerJS
- * negotiates immediately after peer.call / call.answer.
+ * Apply codec prefs once tracks exist. Does not wrap createOffer/createAnswer
+ * (wrapping + SDP munging caused renegotiation failures / flash-black).
  */
 export function installDiscordCodecHooks(
   pc: RTCPeerConnection | null | undefined,
 ): void {
-  if (!pc || (pc as RTCPeerConnection & { __lumeCodecHooks?: boolean }).__lumeCodecHooks) {
-    return
-  }
-  ;(pc as RTCPeerConnection & { __lumeCodecHooks?: boolean }).__lumeCodecHooks =
-    true
-
-  const apply = () => preferDiscordVideoCodecs(pc)
-
-  type CreateFn = (options?: RTCOfferOptions) => Promise<RTCSessionDescriptionInit>
-
-  const wrapCreate = (original: CreateFn): CreateFn => {
-    return async (options?: RTCOfferOptions) => {
-      apply()
-      const desc = await original.call(pc, options)
-      if (desc?.sdp) {
-        desc.sdp = preferVp8Vp9InSdp(desc.sdp)
-      }
-      return desc
-    }
-  }
-
-  try {
-    const offerOrig = pc.createOffer.bind(pc) as CreateFn
-    const answerOrig = pc.createAnswer.bind(pc) as CreateFn
-    pc.createOffer = wrapCreate(offerOrig) as typeof pc.createOffer
-    pc.createAnswer = wrapCreate(answerOrig) as typeof pc.createAnswer
-  } catch {
-    apply()
-  }
-}
-
-/** Reorder m=video payload types so VP9/VP8 (then AV1) lead the list. */
-export function preferVp8Vp9InSdp(sdp: string): string {
-  const lines = sdp.split(/\r\n|\n|\r/)
-  const videoPts = new Map<string, string>() // pt -> codec name upper
-
-  for (const line of lines) {
-    const m = /^a=rtpmap:(\d+)\s+([A-Za-z0-9\-]+)\//i.exec(line)
-    if (m) videoPts.set(m[1], m[2].toUpperCase())
-  }
-
-  const rankPt = (pt: string): number => {
-    const name = videoPts.get(pt) ?? ''
-    if (name.startsWith('VP9')) return 0
-    if (name.startsWith('VP8')) return 1
-    if (name.startsWith('AV1')) return 2
-    if (name.startsWith('H264') || name.startsWith('H.264')) return 3
-    return 40
-  }
-
-  return lines
-    .map((line) => {
-      if (!line.startsWith('m=video ')) return line
-      const parts = line.split(' ')
-      // m=video port proto pt pt pt...
-      if (parts.length < 4) return line
-      const head = parts.slice(0, 3)
-      const payloads = parts.slice(3)
-      const sorted = [...payloads].sort((a, b) => rankPt(a) - rankPt(b))
-      return [...head, ...sorted].join(' ')
-    })
-    .join('\r\n')
+  if (!pc) return
+  preferDiscordVideoCodecs(pc)
+  const onTrack = () => preferDiscordVideoCodecs(pc)
+  pc.addEventListener('track', onTrack)
 }
 
 /** Tune video sender like a screen-share: high bitrate, no forced downscale. */
@@ -141,11 +94,39 @@ export async function tuneScreenShareSender(
       encoding.maxBitrate = 12_000_000
       encoding.maxFramerate = 60
     }
-    // Prefer maintaining resolution for screen content when the stack supports it.
-    ;(params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
-      'maintain-resolution'
+    ;(
+      params as RTCRtpSendParameters & { degradationPreference?: string }
+    ).degradationPreference = 'maintain-resolution'
     await sender.setParameters(params)
   } catch {
     // Optional tuning.
+  }
+}
+
+/**
+ * Swap tracks on an existing PeerConnection instead of closing the call
+ * (avoids the flash where video appears then vanishes on renegotiation).
+ */
+export async function replaceOutboundTracks(
+  pc: RTCPeerConnection,
+  stream: MediaStream,
+): Promise<boolean> {
+  try {
+    const senders = pc.getSenders()
+    for (const track of stream.getTracks()) {
+      const sender = senders.find((s) => s.track?.kind === track.kind)
+      if (sender) {
+        await sender.replaceTrack(track)
+      } else if (typeof pc.addTrack === 'function') {
+        pc.addTrack(track, stream)
+      }
+    }
+    for (const sender of pc.getSenders()) {
+      void tuneScreenShareSender(sender)
+    }
+    preferDiscordVideoCodecs(pc)
+    return true
+  } catch {
+    return false
   }
 }
