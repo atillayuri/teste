@@ -13,6 +13,7 @@ import {
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
 import {
   streamHasLiveVideo,
+  streamHasProvenLiveVideo,
   videoElementHasPicture,
 } from '../lib/liveVideo'
 import { startRelayPlayer } from '../lib/relayPlayer'
@@ -249,28 +250,32 @@ function VideoSurface({
       return
     }
     const started = Date.now()
-    let stickyRelay = false
+    let lockedToRelay = false
     const timer = window.setInterval(() => {
       const el = ref.current
-      const webrtcLive = streamHasLiveVideo(stream)
-      // Prefer direct WebRTC only when it truly paints live frames.
-      if (webrtcLive && videoElementHasPicture(el) && el?.srcObject === stream) {
-        stickyRelay = false
+      const provenWebrtc =
+        streamHasProvenLiveVideo(stream) &&
+        el?.srcObject === stream &&
+        videoElementHasPicture(el)
+
+      // Only leave JPEG relay when WebRTC has proven, painted frames.
+      if (provenWebrtc) {
+        lockedToRelay = false
         setRelayOn(false)
         return
       }
-      // CGNAT / BH: fall back to HTTPS JPEG relay and stick with it.
-      if (
-        !webrtcLive &&
-        (stickyRelay || Date.now() - started > 700) &&
-        !videoElementHasPicture(el)
-      ) {
-        stickyRelay = true
+
+      if (lockedToRelay) {
         setRelayOn(true)
-      } else if (!webrtcLive && stickyRelay) {
-        setRelayOn(true)
+        return
       }
-    }, 400)
+
+      // CGNAT / BH: start HTTPS JPEG relay quickly and lock once it paints.
+      if (Date.now() - started > 600) {
+        setRelayOn(true)
+        if (videoElementHasPicture(el)) lockedToRelay = true
+      }
+    }, 350)
     return () => window.clearInterval(timer)
   }, [relayRoom, stream, ref])
 
