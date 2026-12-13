@@ -25,12 +25,23 @@ export type HostStatus =
   | 'sharing'
   | 'error'
 
+export type RoomRosterMember = {
+  id: string
+  name: string
+  role: 'host' | 'viewer'
+  transmitting: boolean
+}
+
 type HostSession = {
   status: HostStatus
   roomCode: string | null
   viewerCount: number
   error: string | null
   localStream: MediaStream | null
+  displayName: string
+  members: RoomRosterMember[]
+  transmitterName: string | null
+  setDisplayName: (name: string) => void
   start: () => Promise<void>
   startSharing: () => Promise<void>
   startCamera: () => Promise<void>
@@ -40,12 +51,26 @@ type HostSession = {
 
 type JoinPayload = { type: 'join' | 'request-media'; callToken?: string }
 
+function readStoredDisplayName(): string {
+  if (typeof window === 'undefined') return 'Anfitrião'
+  try {
+    const saved = window.localStorage.getItem('lume-display-name')
+    const trimmed = (saved ?? '').trim().slice(0, 64)
+    return trimmed || 'Anfitrião'
+  } catch {
+    return 'Anfitrião'
+  }
+}
+
 export function useHostSession(): HostSession {
   const [status, setStatus] = useState<HostStatus>('idle')
   const [roomCode, setRoomCode] = useState<string | null>(null)
   const [viewerCount, setViewerCount] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [localStream, setLocalStream] = useState<MediaStream | null>(null)
+  const [displayName, setDisplayNameState] = useState(readStoredDisplayName)
+  const [members, setMembers] = useState<RoomRosterMember[]>([])
+  const [transmitterName, setTransmitterName] = useState<string | null>(null)
 
   const peerRef = useRef<Peer | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -59,8 +84,21 @@ export function useHostSession(): HostSession {
   const heartbeatTimerRef = useRef<number | null>(null)
   const rebuildTimerRef = useRef<number | null>(null)
   const peerIdRef = useRef<string | null>(null)
+  const sharingRef = useRef(false)
+  const displayNameRef = useRef(displayName)
   const openPeerRef = useRef<() => Promise<string>>(async () => '')
   const stopRelayRef = useRef<(() => void) | null>(null)
+
+  const setDisplayName = useCallback((name: string) => {
+    const next = name.trim().slice(0, 64) || 'Anfitrião'
+    displayNameRef.current = next
+    setDisplayNameState(next)
+    try {
+      window.localStorage.setItem('lume-display-name', next)
+    } catch {
+      // ignore quota / private mode
+    }
+  }, [])
 
   const syncViewerCount = useCallback(() => {
     setViewerCount(viewersRef.current.size)
@@ -89,11 +127,25 @@ export function useHostSession(): HostSession {
     const hostToken = hostTokenRef.current
     const peerId = peerIdRef.current
     if (!code || !hostToken || !peerId || disposedRef.current) return false
-    const result = await apiJson('/api/rooms/heartbeat', {
+    const result = await apiJson<{
+      ok?: boolean
+      members?: RoomRosterMember[]
+      transmitterName?: string | null
+    }>('/api/rooms/heartbeat', {
       method: 'POST',
-      body: JSON.stringify({ code, hostToken, peerId }),
+      body: JSON.stringify({
+        code,
+        hostToken,
+        peerId,
+        sharing: sharingRef.current,
+        displayName: displayNameRef.current,
+      }),
     })
-    return result.ok
+    if (result.ok) {
+      // Presence list is refreshed by a dedicated poll; heartbeat stays lean.
+      return true
+    }
+    return false
   }, [])
 
   const startHeartbeat = useCallback(() => {
@@ -395,6 +447,7 @@ export function useHostSession(): HostSession {
 
   const endSession = useCallback(() => {
     disposedRef.current = true
+    sharingRef.current = false
     const code = roomCodeRef.current
     const hostToken = hostTokenRef.current
     if (code && hostToken) {
@@ -408,24 +461,46 @@ export function useHostSession(): HostSession {
     roomCodeRef.current = null
     hostTokenRef.current = null
     setRoomCode(null)
+    setMembers([])
+    setTransmitterName(null)
     setError(null)
     setStatus('idle')
   }, [cleanupPeer, cleanupStream])
 
+  const refreshRoster = useCallback(async () => {
+    const code = roomCodeRef.current
+    if (!code || disposedRef.current) return
+    const presence = await apiJson<{
+      members?: RoomRosterMember[]
+      transmitterName?: string | null
+      sharing?: boolean
+    }>('/api/rooms/presence', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    })
+    if (!presence.ok || disposedRef.current) return
+    setMembers(presence.data.members ?? [])
+    setTransmitterName(presence.data.transmitterName ?? null)
+  }, [])
+
   const stopSharing = useCallback(() => {
     cleanupStream()
+    sharingRef.current = false
     setStatus('ready')
+    void sendHeartbeat()
     for (const viewerId of viewersRef.current.keys()) {
       pushMediaToViewer(viewerId)
     }
-  }, [cleanupStream, pushMediaToViewer])
+  }, [cleanupStream, pushMediaToViewer, sendHeartbeat])
 
   const publishStream = useCallback(
     (stream: MediaStream) => {
       const videoTrack = stream.getVideoTracks()[0]
       videoTrack?.addEventListener('ended', () => {
         cleanupStream()
+        sharingRef.current = false
         setStatus((prev) => (prev === 'idle' ? prev : 'ready'))
+        void sendHeartbeat()
         for (const viewerId of viewersRef.current.keys()) {
           pushMediaToViewer(viewerId)
         }
@@ -434,7 +509,9 @@ export function useHostSession(): HostSession {
 
       streamRef.current = stream
       setLocalStream(stream)
+      sharingRef.current = true
       setStatus('sharing')
+      void sendHeartbeat()
       stopRelayRef.current?.()
       const code = roomCodeRef.current
       const hostToken = hostTokenRef.current
@@ -449,7 +526,7 @@ export function useHostSession(): HostSession {
         if (conn.open) conn.send({ type: 'share-started' })
       }
     },
-    [cleanupStream, pushMediaToViewer],
+    [cleanupStream, pushMediaToViewer, sendHeartbeat],
   )
 
   const startSharing = useCallback(async () => {
@@ -554,6 +631,7 @@ export function useHostSession(): HostSession {
         }
       }
       void sendHeartbeat()
+      void refreshRoster()
     }
     document.addEventListener('visibilitychange', onVisible)
     window.addEventListener('focus', onVisible)
@@ -561,7 +639,16 @@ export function useHostSession(): HostSession {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onVisible)
     }
-  }, [scheduleRebuild, sendHeartbeat])
+  }, [refreshRoster, scheduleRebuild, sendHeartbeat])
+
+  useEffect(() => {
+    if (!roomCode || status === 'idle' || status === 'error') return
+    void refreshRoster()
+    const timer = window.setInterval(() => {
+      void refreshRoster()
+    }, 4_000)
+    return () => window.clearInterval(timer)
+  }, [refreshRoster, roomCode, status])
 
   useEffect(() => {
     return () => {
@@ -577,6 +664,10 @@ export function useHostSession(): HostSession {
     viewerCount,
     error,
     localStream,
+    displayName,
+    members,
+    transmitterName,
+    setDisplayName,
     start,
     startSharing,
     startCamera,

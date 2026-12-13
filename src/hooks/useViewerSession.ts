@@ -10,6 +10,7 @@ import {
 } from '../lib/webrtcCodecs'
 
 const POLL_MS = 4_000
+const MEMBER_MS = 12_000
 
 export type ViewerStatus =
   | 'idle'
@@ -18,11 +19,23 @@ export type ViewerStatus =
   | 'watching'
   | 'error'
 
+export type ViewerRosterMember = {
+  id: string
+  name: string
+  role: 'host' | 'viewer'
+  transmitting: boolean
+}
+
 type ViewerSession = {
   status: ViewerStatus
   roomCode: string | null
   remoteStream: MediaStream | null
   error: string | null
+  displayName: string
+  members: ViewerRosterMember[]
+  transmitterName: string | null
+  sharing: boolean
+  setDisplayName: (name: string) => void
   join: (code: string) => Promise<void>
   leave: () => void
 }
@@ -37,11 +50,39 @@ function joinErrorMessage(_status: number, error: string): string {
   return 'Não foi possível entrar na sala.'
 }
 
+function readViewerDisplayName(): string {
+  if (typeof window === 'undefined') return 'Visitante'
+  try {
+    const saved = window.localStorage.getItem('lume-display-name')
+    const trimmed = (saved ?? '').trim().slice(0, 64)
+    return trimmed || 'Visitante'
+  } catch {
+    return 'Visitante'
+  }
+}
+
+function readOrCreateMemberId(): string {
+  if (typeof window === 'undefined') return `viewer:${Date.now()}`
+  try {
+    const existing = window.localStorage.getItem('lume-member-id')
+    if (existing && existing.length >= 8) return existing.slice(0, 128)
+    const id = `viewer:${crypto.randomUUID()}`
+    window.localStorage.setItem('lume-member-id', id)
+    return id
+  } catch {
+    return `viewer:${Date.now()}`
+  }
+}
+
 export function useViewerSession(): ViewerSession {
   const [status, setStatus] = useState<ViewerStatus>('idle')
   const [roomCode, setRoomCode] = useState<string | null>(null)
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [displayName, setDisplayNameState] = useState(readViewerDisplayName)
+  const [members, setMembers] = useState<ViewerRosterMember[]>([])
+  const [transmitterName, setTransmitterName] = useState<string | null>(null)
+  const [sharing, setSharing] = useState(false)
 
   const peerRef = useRef<Peer | null>(null)
   const callRef = useRef<MediaConnection | null>(null)
@@ -49,13 +90,27 @@ export function useViewerSession(): ViewerSession {
   const disposedRef = useRef(false)
   const retryTimerRef = useRef<number | null>(null)
   const pollTimerRef = useRef<number | null>(null)
+  const memberTimerRef = useRef<number | null>(null)
   const roomCodeRef = useRef<string | null>(null)
   const sessionRef = useRef<{ peerId: string; callToken: string } | null>(null)
   const localPlaceholderRef = useRef<MediaStream | null>(null)
   const hasLiveVideoRef = useRef(false)
+  const displayNameRef = useRef(displayName)
+  const memberIdRef = useRef(readOrCreateMemberId())
   const connectToHostRef = useRef<
     (peer: Peer, hostPeerId: string, callToken: string) => void
   >(() => undefined)
+
+  const setDisplayName = useCallback((name: string) => {
+    const next = name.trim().slice(0, 64) || 'Visitante'
+    displayNameRef.current = next
+    setDisplayNameState(next)
+    try {
+      window.localStorage.setItem('lume-display-name', next)
+    } catch {
+      // ignore
+    }
+  }, [])
 
   const clearRetry = useCallback(() => {
     if (retryTimerRef.current !== null) {
@@ -71,9 +126,46 @@ export function useViewerSession(): ViewerSession {
     }
   }, [])
 
+  const clearMemberPulse = useCallback(() => {
+    if (memberTimerRef.current !== null) {
+      window.clearInterval(memberTimerRef.current)
+      memberTimerRef.current = null
+    }
+  }, [])
+
+  const pulseMembership = useCallback(async () => {
+    const code = roomCodeRef.current
+    if (!code || disposedRef.current) return
+    const result = await apiJson<{
+      members?: ViewerRosterMember[]
+      transmitterName?: string | null
+      sharing?: boolean
+    }>('/api/rooms/members', {
+      method: 'POST',
+      body: JSON.stringify({
+        code,
+        memberId: memberIdRef.current,
+        displayName: displayNameRef.current,
+      }),
+    })
+    if (!result.ok || disposedRef.current) return
+    setMembers(result.data.members ?? [])
+    setTransmitterName(result.data.transmitterName ?? null)
+    setSharing(Boolean(result.data.sharing))
+  }, [])
+
+  const startMemberPulse = useCallback(() => {
+    clearMemberPulse()
+    void pulseMembership()
+    memberTimerRef.current = window.setInterval(() => {
+      void pulseMembership()
+    }, MEMBER_MS)
+  }, [clearMemberPulse, pulseMembership])
+
   const cleanup = useCallback(() => {
     clearRetry()
     clearPoll()
+    clearMemberPulse()
     callRef.current?.close()
     callRef.current = null
     connRef.current?.close()
@@ -85,7 +177,10 @@ export function useViewerSession(): ViewerSession {
     localPlaceholderRef.current?.getTracks().forEach((t) => t.stop())
     localPlaceholderRef.current = null
     setRemoteStream(null)
-  }, [clearPoll, clearRetry])
+    setMembers([])
+    setTransmitterName(null)
+    setSharing(false)
+  }, [clearMemberPulse, clearPoll, clearRetry])
 
   const leave = useCallback(() => {
     disposedRef.current = true
@@ -232,11 +327,18 @@ export function useViewerSession(): ViewerSession {
           code: string
           peerId: string | null
           hostOnline: boolean
+          sharing?: boolean
+          transmitterName?: string | null
+          members?: ViewerRosterMember[]
         }>('/api/rooms/presence', {
           method: 'POST',
           body: JSON.stringify({ code: roomCodeRef.current }),
         })
         if (!presence.ok || disposedRef.current || !peerRef.current) return
+
+        setMembers(presence.data.members ?? [])
+        setTransmitterName(presence.data.transmitterName ?? null)
+        setSharing(Boolean(presence.data.sharing))
 
         if (!presence.data.hostOnline || !presence.data.peerId) {
           setError('Anfitrião reconectando. Entrando de novo em instantes…')
@@ -317,6 +419,7 @@ export function useViewerSession(): ViewerSession {
           setStatus('waiting')
           connectToHost(peer, joined.data.peerId, joined.data.callToken)
           startPolling()
+          startMemberPulse()
           resolve()
         })
 
@@ -380,6 +483,7 @@ export function useViewerSession(): ViewerSession {
       clearRetry,
       connectToHost,
       refreshCallToken,
+      startMemberPulse,
       startPolling,
     ],
   )
@@ -396,6 +500,11 @@ export function useViewerSession(): ViewerSession {
     roomCode,
     remoteStream,
     error,
+    displayName,
+    members,
+    transmitterName,
+    sharing,
+    setDisplayName,
     join,
     leave,
   }

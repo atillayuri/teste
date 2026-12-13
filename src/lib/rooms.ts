@@ -21,6 +21,15 @@ type RoomRow = {
   stage: string
   expires_at: string | Date
   last_seen_at: string | Date | null
+  sharing: boolean
+  host_display_name: string | null
+}
+
+export type RoomMember = {
+  id: string
+  name: string
+  role: 'host' | 'viewer'
+  transmitting: boolean
 }
 
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
@@ -30,6 +39,10 @@ export async function purgeExpired(stage: IdentityStage): Promise<void> {
      where stage = $1
        and (expires_at <= now() or created_at < now() - interval '4 hours')`,
     [stage],
+  )
+  await sql(
+    `delete from room_members
+     where last_seen_at < now() - interval '3 minutes'`,
   )
   await sql(`delete from rate_limits where reset_at <= now()`)
 }
@@ -66,7 +79,9 @@ export async function getActiveRoom(
   stage: IdentityStage,
 ): Promise<RoomRow | null> {
   const rows = await sql<RoomRow>(
-    `select code, host_sub, peer_id, stage, expires_at, last_seen_at
+    `select code, host_sub, peer_id, stage, expires_at, last_seen_at,
+            coalesce(sharing, false) as sharing,
+            host_display_name
      from rooms
      where code = $1 and stage = $2 and expires_at > now()`,
     [code, stage],
@@ -87,29 +102,114 @@ export async function heartbeatRoom(input: {
   hostToken: string
   peerId: string
   stage: IdentityStage
+  sharing?: boolean
+  displayName?: string
 }): Promise<{ peerId: string; expiresAt: string } | null> {
   const peerId = input.peerId.trim()
   if (!peerId || peerId.length > 128) return null
 
   const expiresAt = new Date(Date.now() + ROOM_TTL_MS).toISOString()
+  const displayName = (input.displayName ?? '').trim().slice(0, 64) || null
   const rows = await sql<{ peer_id: string; expires_at: string | Date }>(
     `update rooms
      set peer_id = $1,
          last_seen_at = now(),
-         expires_at = $2
-     where code = $3
-       and host_sub = $4
-       and stage = $5
+         expires_at = $2,
+         sharing = $3,
+         host_display_name = coalesce($4, host_display_name)
+     where code = $5
+       and host_sub = $6
+       and stage = $7
        and expires_at > now()
      returning peer_id, expires_at`,
-    [peerId, expiresAt, input.roomCode, input.hostToken, input.stage],
+    [
+      peerId,
+      expiresAt,
+      input.sharing === true,
+      displayName,
+      input.roomCode,
+      input.hostToken,
+      input.stage,
+    ],
   )
   const row = rows[0]
   if (!row) return null
+
+  await upsertRoomMember({
+    roomCode: input.roomCode,
+    memberId: `host:${input.hostToken.slice(0, 12)}`,
+    displayName: displayName || 'Anfitrião',
+    role: 'host',
+  })
+
   return {
     peerId: row.peer_id,
     expiresAt: new Date(row.expires_at).toISOString(),
   }
+}
+
+export async function upsertRoomMember(input: {
+  roomCode: string
+  memberId: string
+  displayName: string
+  role: 'host' | 'viewer'
+}): Promise<void> {
+  const memberId = input.memberId.trim().slice(0, 128)
+  const displayName = input.displayName.trim().slice(0, 64) || 'Visitante'
+  if (!memberId) return
+  await sql(
+    `insert into room_members (room_code, member_id, display_name, role, last_seen_at)
+     values ($1, $2, $3, $4, now())
+     on conflict (room_code, member_id) do update
+       set display_name = excluded.display_name,
+           role = excluded.role,
+           last_seen_at = now()`,
+    [input.roomCode, memberId, displayName, input.role],
+  )
+}
+
+export async function listRoomRoster(
+  room: RoomRow,
+): Promise<RoomMember[]> {
+  const hostOnline = isHostOnline(room)
+  const hostName = (room.host_display_name || 'Anfitrião').slice(0, 64)
+  const hostId = `host:${room.host_sub.slice(0, 12)}`
+
+  const members: RoomMember[] = []
+  if (hostOnline) {
+    members.push({
+      id: hostId,
+      name: hostName,
+      role: 'host',
+      transmitting: Boolean(room.sharing),
+    })
+  }
+
+  const rows = await sql<{
+    member_id: string
+    display_name: string
+    role: string
+  }>(
+    `select member_id, display_name, role
+     from room_members
+     where room_code = $1
+       and last_seen_at > now() - interval '90 seconds'
+       and role = 'viewer'
+     order by last_seen_at desc
+     limit 40`,
+    [room.code],
+  )
+
+  for (const row of rows) {
+    members.push({
+      id: row.member_id,
+      name: row.display_name || 'Visitante',
+      role: 'viewer',
+      transmitting: false,
+    })
+  }
+
+  return members
 }
 
 export async function issueCallToken(
@@ -168,7 +268,9 @@ export async function verifyCallToken(input: {
   stage: IdentityStage
 }): Promise<{ viewerSub: string } | null> {
   const rooms = await sql<RoomRow>(
-    `select code, host_sub, peer_id, stage, expires_at, last_seen_at
+    `select code, host_sub, peer_id, stage, expires_at, last_seen_at,
+            coalesce(sharing, false) as sharing,
+            host_display_name
      from rooms
      where code = $1
        and host_sub = $2
@@ -214,7 +316,8 @@ export async function endRoom(
 export async function clearPresenceByPeerId(peerId: string): Promise<boolean> {
   const rows = await sql<{ code: string }>(
     `update rooms
-     set last_seen_at = null
+     set last_seen_at = null,
+         sharing = false
      where peer_id = $1
        and expires_at > now()
        and last_seen_at is not null

@@ -21,9 +21,16 @@ try {
   const done = new Set(rows.map((r) => r.name))
   for (const file of files.filter((f) => !done.has(f))) {
     const migration = await readFile(`migrations/${file}`, 'utf8')
+    // Run statements one-by-one — some hosted Postgres proxies reject multi-statement queries.
+    const statements = migration
+      .split(';')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
     await client.query('begin')
     try {
-      await client.query(migration)
+      for (const statement of statements) {
+        await client.query(statement)
+      }
       await client.query('insert into schema_migrations (name) values ($1)', [file])
       await client.query('commit')
       console.log('applied', file)
