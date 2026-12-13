@@ -1,5 +1,5 @@
 /* Lume service worker — app shell cache for installability / offline home. */
-const CACHE = 'lume-shell-v21-peerjs'
+const CACHE = 'lume-shell-v22-peercloud'
 
 const PRECACHE = ['/', '/manifest.webmanifest', '/favicon.svg', '/icons/icon-192.png', '/icons/icon-512.png']
 
@@ -30,9 +30,26 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
 
-  // Never cache room/auth APIs — always network.
+  // Never cache room/auth APIs or signaling — always network.
   if (url.pathname.startsWith('/api/')) return
   if (url.pathname.startsWith('/peerjs')) return
+
+  // Next bundles: network first so viewers never keep a stale page-*.js
+  // that still probed /peerjs and logged 404.
+  if (url.pathname.startsWith('/_next/static/')) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone()
+            void caches.open(CACHE).then((cache) => cache.put(request, copy))
+          }
+          return response
+        })
+        .catch(() => caches.match(request)),
+    )
+    return
+  }
 
   // Navigations: network first, fall back to cached shell.
   if (request.mode === 'navigate') {
@@ -48,12 +65,12 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // Static assets: cache first, then network.
+  // Icons / other static: cache first, then network.
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached
       return fetch(request).then((response) => {
-        if (response.ok && (url.pathname.startsWith('/_next/static/') || url.pathname.startsWith('/icons/'))) {
+        if (response.ok && url.pathname.startsWith('/icons/')) {
           const copy = response.clone()
           void caches.open(CACHE).then((cache) => cache.put(request, copy))
         }
