@@ -43,6 +43,8 @@ type HostSession = {
   transmitterName: string | null
   setDisplayName: (name: string) => void
   start: () => Promise<void>
+  /** Take over an already-created room (e.g. public LUME claim). */
+  adopt: (input: { code: string; hostToken: string }) => Promise<void>
   startSharing: () => Promise<void>
   startCamera: () => Promise<void>
   stopSharing: () => void
@@ -569,6 +571,28 @@ export function useHostSession(): HostSession {
     }
   }, [publishStream])
 
+  const openAsHost = useCallback(
+    async (code: string, hostToken: string) => {
+      roomCodeRef.current = code
+      hostTokenRef.current = hostToken
+      setRoomCode(code)
+      try {
+        await openPeer()
+        if (disposedRef.current) return
+        setStatus('ready')
+      } catch {
+        if (disposedRef.current) return
+        const message =
+          'Falha ao abrir a sala. Verifique a conexão e tente novamente.'
+        setError(message)
+        setStatus('error')
+        cleanupPeer()
+        throw new Error(message)
+      }
+    },
+    [cleanupPeer, openPeer],
+  )
+
   const start = useCallback(async () => {
     disposedRef.current = false
     setError(null)
@@ -594,25 +618,19 @@ export function useHostSession(): HostSession {
       throw new Error(message)
     }
 
-    const { code, hostToken } = created.data
-    roomCodeRef.current = code
-    hostTokenRef.current = hostToken
-    setRoomCode(code)
+    await openAsHost(created.data.code, created.data.hostToken)
+  }, [ensurePlaceholder, openAsHost])
 
-    try {
-      await openPeer()
-      if (disposedRef.current) return
-      setStatus('ready')
-    } catch {
-      if (disposedRef.current) return
-      const message =
-        'Falha ao abrir a sala. Verifique a conexão e tente novamente.'
-      setError(message)
-      setStatus('error')
-      cleanupPeer()
-      throw new Error(message)
-    }
-  }, [cleanupPeer, ensurePlaceholder, openPeer])
+  const adopt = useCallback(
+    async (input: { code: string; hostToken: string }) => {
+      disposedRef.current = false
+      setError(null)
+      setStatus('connecting')
+      ensurePlaceholder()
+      await openAsHost(input.code, input.hostToken)
+    },
+    [ensurePlaceholder, openAsHost],
+  )
 
   useEffect(() => {
     const onVisible = () => {
@@ -669,6 +687,7 @@ export function useHostSession(): HostSession {
     transmitterName,
     setDisplayName,
     start,
+    adopt,
     startSharing,
     startCamera,
     stopSharing,

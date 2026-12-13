@@ -32,6 +32,9 @@ export type RoomMember = {
   transmitting: boolean
 }
 
+export const PUBLIC_ROOM_CODE = 'LUME'
+const PUBLIC_ROOM_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
 export async function purgeExpired(stage: IdentityStage): Promise<void> {
   await sql(`delete from rooms where stage = $1 and expires_at <= now()`, [stage])
   await sql(
@@ -40,10 +43,22 @@ export async function purgeExpired(stage: IdentityStage): Promise<void> {
        and (expires_at <= now() or created_at < now() - interval '4 hours')`,
     [stage],
   )
-  await sql(
-    `delete from room_members
-     where last_seen_at < now() - interval '3 minutes'`,
-  )
+  try {
+    await sql(
+      `delete from room_members
+       where last_seen_at < now() - interval '3 minutes'`,
+    )
+  } catch {
+    // Lobby table may not exist yet on older deploys.
+  }
+  try {
+    await sql(
+      `delete from relay_chunks
+       where room_code not in (select code from rooms)`,
+    )
+  } catch {
+    // Relay table optional on fresh local DBs.
+  }
   await sql(`delete from rate_limits where reset_at <= now()`)
 }
 
@@ -140,6 +155,7 @@ export async function heartbeatRoom(input: {
     memberId: `host:${input.hostToken.slice(0, 12)}`,
     displayName: displayName || 'Anfitrião',
     role: 'host',
+    stage: input.stage,
   })
 
   return {
@@ -153,19 +169,73 @@ export async function upsertRoomMember(input: {
   memberId: string
   displayName: string
   role: 'host' | 'viewer'
+  stage?: IdentityStage
 }): Promise<void> {
   const memberId = input.memberId.trim().slice(0, 128)
   const displayName = input.displayName.trim().slice(0, 64) || 'Visitante'
   if (!memberId) return
+  const stage = input.stage ?? 'production'
+  try {
+    await sql(
+      `insert into room_members (stage, room_code, member_id, display_name, role, last_seen_at)
+       values ($1, $2, $3, $4, $5, now())
+       on conflict (stage, room_code, member_id) do update
+         set display_name = excluded.display_name,
+             role = excluded.role,
+             last_seen_at = now()`,
+      [stage, input.roomCode, memberId, displayName, input.role],
+    )
+  } catch {
+    // Fallback for DBs that still have the pre-stage lobby primary key.
+    await sql(
+      `insert into room_members (room_code, member_id, display_name, role, last_seen_at)
+       values ($1, $2, $3, $4, now())
+       on conflict (room_code, member_id) do update
+         set display_name = excluded.display_name,
+             role = excluded.role,
+             last_seen_at = now()`,
+      [input.roomCode, memberId, displayName, input.role],
+    )
+  }
+}
+
+/** Permanent public room: claim host if empty/offline, otherwise join as viewer. */
+export async function ensurePublicRoom(
+  stage: IdentityStage,
+): Promise<
+  | { role: 'host'; code: string; peerId: string; hostToken: string }
+  | { role: 'viewer'; code: string }
+> {
+  await purgeExpired(stage)
+
+  const existing = await getActiveRoom(PUBLIC_ROOM_CODE, stage)
+  if (existing && isHostOnline(existing)) {
+    return { role: 'viewer', code: PUBLIC_ROOM_CODE }
+  }
+
+  const hostToken = createHostToken()
+  const peerId = createPeerId()
+  const expiresAt = new Date(Date.now() + PUBLIC_ROOM_TTL_MS).toISOString()
+
   await sql(
-    `insert into room_members (room_code, member_id, display_name, role, last_seen_at)
-     values ($1, $2, $3, $4, now())
-     on conflict (room_code, member_id) do update
-       set display_name = excluded.display_name,
-           role = excluded.role,
-           last_seen_at = now()`,
-    [input.roomCode, memberId, displayName, input.role],
+    `insert into rooms
+       (code, host_sub, peer_id, expires_at, stage, last_seen_at, sharing, host_display_name)
+     values ($1, $2, $3, $4, $5, null, false, 'Anfitrião')
+     on conflict (stage, code) do update
+       set host_sub = excluded.host_sub,
+           peer_id = excluded.peer_id,
+           expires_at = excluded.expires_at,
+           last_seen_at = null,
+           sharing = false`,
+    [PUBLIC_ROOM_CODE, hostToken, peerId, expiresAt, stage],
   )
+
+  return {
+    role: 'host',
+    code: PUBLIC_ROOM_CODE,
+    peerId,
+    hostToken,
+  }
 }
 
 export async function listRoomRoster(
@@ -185,28 +255,33 @@ export async function listRoomRoster(
     })
   }
 
-  const rows = await sql<{
-    member_id: string
-    display_name: string
-    role: string
-  }>(
-    `select member_id, display_name, role
-     from room_members
-     where room_code = $1
-       and last_seen_at > now() - interval '90 seconds'
-       and role = 'viewer'
-     order by last_seen_at desc
-     limit 40`,
-    [room.code],
-  )
+  try {
+    const rows = await sql<{
+      member_id: string
+      display_name: string
+      role: string
+    }>(
+      `select member_id, display_name, role
+       from room_members
+       where room_code = $1
+         and stage = $2
+         and last_seen_at > now() - interval '90 seconds'
+         and role = 'viewer'
+       order by last_seen_at desc
+       limit 40`,
+      [room.code, room.stage],
+    )
 
-  for (const row of rows) {
-    members.push({
-      id: row.member_id,
-      name: row.display_name || 'Visitante',
-      role: 'viewer',
-      transmitting: false,
-    })
+    for (const row of rows) {
+      members.push({
+        id: row.member_id,
+        name: row.display_name || 'Visitante',
+        role: 'viewer',
+        transmitting: false,
+      })
+    }
+  } catch {
+    // Older room_members schemas without stage still work for host-only roster.
   }
 
   return members
