@@ -1,5 +1,5 @@
 /* Lume service worker — app shell cache for installability / offline home. */
-const CACHE = 'lume-shell-v20-flashfix'
+const CACHE = 'lume-shell-v21-peerjs'
 
 const PRECACHE = ['/', '/manifest.webmanifest', '/favicon.svg', '/icons/icon-192.png', '/icons/icon-512.png']
 

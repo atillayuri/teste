@@ -2,12 +2,14 @@
   "name": "lume",
   "private": true,
   "version": "0.1.0",
+  "main": "server.mjs",
   "scripts": {
     "dev": "node server.mjs",
     "build": "next build && node scripts/migrate.mjs",
     "start": "NODE_ENV=production node server.mjs",
     "migrate": "node scripts/migrate.mjs"
   },
+
   "dependencies": {
     "@electric-sql/pglite": "^0.6.2",
     "express": "^5.3.0",

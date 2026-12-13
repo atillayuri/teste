@@ -54,13 +54,18 @@ function localOptions(iceServers: RTCIceServer[]): PeerJSOption {
   }
 }
 
+type PeerProbe = {
+  name?: string
+  lumeBroker?: string
+}
+
 let cached: PeerJSOption | null = null
 let resolving: Promise<PeerJSOption> | null = null
 
 /**
- * Prefer same-origin PeerServer when it is mounted.
- * Published hosting has no /peerjs broker, so use the public PeerJS cloud.
- * Dead public TURN is omitted; CGNAT viewers fall back to the HTTPS relay.
+ * Prefer same-origin Express PeerServer when it is really mounted (server.mjs).
+ * On Next-only publish, GET /peerjs returns lumeBroker:"cloud" → public PeerJS.
+ * Never ask for TURN; CGNAT viewers use the HTTPS relay.
  */
 export async function resolvePeerOptions(): Promise<PeerJSOption> {
   if (cached) return cached
@@ -76,8 +81,14 @@ export async function resolvePeerOptions(): Promise<PeerJSOption> {
     try {
       const response = await fetch('/peerjs', { cache: 'no-store' })
       if (response.ok) {
-        const payload = (await response.json()) as { name?: string }
-        if (typeof payload.name === 'string' && payload.name.includes('PeerJS')) {
+        const payload = (await response.json()) as PeerProbe
+        const isPeer =
+          typeof payload.name === 'string' && payload.name.includes('PeerJS')
+        if (isPeer && payload.lumeBroker === 'cloud') {
+          cached = cloudOptions(iceServers)
+          return cached
+        }
+        if (isPeer) {
           cached = localOptions(iceServers)
           return cached
         }
