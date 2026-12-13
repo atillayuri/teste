@@ -11,8 +11,20 @@ import {
   readSalaFromUrl,
 } from '../lib/clientRoom'
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
-import { videoElementHasPicture } from '../lib/liveVideo'
+import {
+  streamHasLiveVideo,
+  videoElementHasPicture,
+} from '../lib/liveVideo'
 import { startRelayPlayer } from '../lib/relayPlayer'
+
+function canPlayWebmRelay(): boolean {
+  if (typeof MediaSource === 'undefined') return false
+  return (
+    MediaSource.isTypeSupported('video/webm;codecs=vp8,opus') ||
+    MediaSource.isTypeSupported('video/webm;codecs=vp8') ||
+    MediaSource.isTypeSupported('video/webm')
+  )
+}
 import ThemeToggle from './ThemeToggle'
 
 type Mode = 'home' | 'host' | 'viewer'
@@ -187,6 +199,13 @@ function VideoSurface({
   const shellRef = frameRef ?? localFrameRef
   const [hasPicture, setHasPicture] = useState(false)
   const [relayOn, setRelayOn] = useState(false)
+  const sawPictureRef = useRef(false)
+  const relayCapable = Boolean(relayRoom) && canPlayWebmRelay()
+
+  useEffect(() => {
+    sawPictureRef.current = false
+    setRelayOn(false)
+  }, [stream, relayRoom])
 
   useEffect(() => {
     const el = ref.current
@@ -218,9 +237,15 @@ function VideoSurface({
     }
 
     const refresh = () => {
-      // Only real painted frames count — a WebRTC track can be "live" but black
-      // (ICE failed through VPN). Pretending we have a picture blocks the relay.
-      setHasPicture(videoElementHasPicture(el))
+      const painted = videoElementHasPicture(el)
+      if (painted) sawPictureRef.current = true
+      // Host preview (no relay): accept live local tracks even before videoWidth
+      // settles — critical on mobile Safari/Chrome.
+      if (!relayRoom && streamHasLiveVideo(stream) && el.srcObject) {
+        setHasPicture(true)
+        return
+      }
+      setHasPicture(painted)
     }
     refresh()
     el.addEventListener('loadedmetadata', refresh)
@@ -237,36 +262,44 @@ function VideoSurface({
       el.removeEventListener('timeupdate', refresh)
       window.clearInterval(timer)
     }
-  }, [stream, ref, relayOn])
+  }, [stream, ref, relayOn, relayRoom])
 
   useEffect(() => {
-    if (!relayRoom) {
+    if (!relayCapable) {
       setRelayOn(false)
       return
     }
     const started = Date.now()
+    let noPictureMs = 0
     const timer = window.setInterval(() => {
       const el = ref.current
-      // Keep direct WebRTC only when frames actually paint.
       if (videoElementHasPicture(el) && el?.srcObject && !el.src) {
+        sawPictureRef.current = true
+        noPictureMs = 0
         setRelayOn(false)
         return
       }
-      // VPN/CGNAT often yields a black "live" track with no pixels — use HTTPS relay.
-      if (Date.now() - started > 2500 && !videoElementHasPicture(el)) {
+      noPictureMs += 350
+      // Wait longer on mobile — early MSE takeover clears WebRTC and breaks Safari.
+      // Only engage relay if we never saw painted frames (VPN black track).
+      if (
+        Date.now() - started > 6000 &&
+        noPictureMs >= 4000 &&
+        !sawPictureRef.current &&
+        !videoElementHasPicture(el)
+      ) {
         setRelayOn(true)
       }
     }, 350)
     return () => window.clearInterval(timer)
-  }, [relayRoom, stream, ref])
+  }, [relayCapable, stream, ref])
 
   useEffect(() => {
     const el = ref.current
-    if (!relayOn || !relayRoom || !el) return
-    // Do not start relay over a healthy painted WebRTC surface.
+    if (!relayOn || !relayCapable || !relayRoom || !el) return
     if (videoElementHasPicture(el) && el.srcObject && !el.src) return
     return startRelayPlayer(el, relayRoom, () => true)
-  }, [relayOn, relayRoom, ref, stream])
+  }, [relayOn, relayCapable, relayRoom, ref, stream])
 
   return (
     <div

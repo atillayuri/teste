@@ -62,8 +62,12 @@ export function startHostRelay(input: {
     })
   }
 
+  let failCount = 0
+
   const startSession = () => {
     if (stopped) return
+    // Mobile Safari often rejects WebM MediaRecorder — don't spin forever.
+    if (failCount >= 3) return
     try {
       recorder?.stop()
     } catch {
@@ -83,29 +87,40 @@ export function startHostRelay(input: {
         videoBitsPerSecond: 1_200_000,
       })
     } catch {
-      recorder = new MediaRecorder(input.stream)
+      try {
+        recorder = new MediaRecorder(input.stream)
+      } catch {
+        failCount += 1
+        return
+      }
     }
 
     recorder.ondataavailable = (event) => {
       if (stopped || event.data.size === 0) return
+      failCount = 0
       const index = seq
       seq += 1
       upload(event.data, session, index)
     }
 
     recorder.onerror = () => {
-      if (!stopped) window.setTimeout(startSession, 700)
+      failCount += 1
+      if (!stopped && failCount < 3) window.setTimeout(startSession, 1200)
     }
 
     try {
       recorder.start(400)
     } catch {
-      window.setTimeout(startSession, 700)
+      failCount += 1
+      if (failCount < 3) window.setTimeout(startSession, 1200)
     }
   }
 
   startSession()
-  rotateTimer = window.setInterval(startSession, 18_000)
+  rotateTimer = window.setInterval(() => {
+    if (failCount >= 3) return
+    startSession()
+  }, 18_000)
   nudgeTimer = window.setInterval(() => {
     if (stopped || !recorder || recorder.state !== 'recording') return
     try {
