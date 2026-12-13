@@ -487,6 +487,7 @@ function RoomRoster({
 }
 
 function Home({
+  onPublic,
   onHost,
   onJoin,
   busy,
@@ -495,6 +496,7 @@ function Home({
   displayName,
   onDisplayName,
 }: {
+  onPublic: () => void
   onHost: () => void
   onJoin: (code: string) => void
   busy: boolean
@@ -518,8 +520,8 @@ function Home({
         <p className="brand-hero">Lume</p>
         <h2>Uma sala. Quem transmite, quem assiste.</h2>
         <p>
-          Crie uma sala, entre com o código e veja quem está transmitindo a tela —
-          como um canal de voz, com vídeo e áudio ao vivo.
+          Entre na sala pública LUME — veja quem está dentro e quem está
+          transmitindo a tela. Sem criar código.
         </p>
         <label className="name-field">
           Seu nome na sala
@@ -533,8 +535,21 @@ function Home({
           />
         </label>
         <div className="cta-row">
-          <button className="btn btn-primary" type="button" onClick={onHost} disabled={busy}>
-            {busy ? 'Abrindo sala…' : 'Criar sala'}
+          <button
+            className="btn btn-primary"
+            type="button"
+            onClick={onPublic}
+            disabled={busy}
+          >
+            {busy ? 'Entrando…' : 'Entrar na sala pública'}
+          </button>
+          <button
+            className="btn btn-secondary"
+            type="button"
+            onClick={onHost}
+            disabled={busy}
+          >
+            Criar sala privada
           </button>
         </div>
         {me && !me.anonymous && (
@@ -542,10 +557,10 @@ function Home({
         )}
       </div>
 
-      <aside className="hero-panel" aria-label="Entrar em uma sala">
-        <h3>Entrar na sala</h3>
+      <aside className="hero-panel" aria-label="Entrar com código">
+        <h3>Outra sala</h3>
         <p className="hint">
-          Digite o código e entre. Você vê quem está na sala e quem transmite.
+          Se alguém te passou um código privado, cole aqui.
         </p>
         <form className="join-form" onSubmit={submit}>
           <label>
@@ -553,7 +568,7 @@ function Home({
             <input
               value={code}
               onChange={(event) => setCode(normalizeRoomCode(event.target.value))}
-              placeholder="ABCD2345EFGH"
+              placeholder="LUME"
               autoComplete="off"
               spellCheck={false}
               inputMode="text"
@@ -566,7 +581,7 @@ function Home({
             type="submit"
             disabled={busy || code.length < 4}
           >
-            Entrar na sala
+            Entrar
           </button>
         </form>
         {error && <div className="error-banner">{error}</div>}
@@ -892,6 +907,49 @@ export default function LumeApp() {
     }
   }
 
+  const enterPublicRoom = async () => {
+    setHomeError(null)
+    syncDisplayName(lobbyName)
+    const claimed = await apiJson<{
+      code: string
+      role: 'host' | 'viewer'
+      hostToken?: string
+    }>('/api/rooms/public', {
+      method: 'POST',
+      body: '{}',
+    })
+    if (!claimed.ok) {
+      setHomeError(
+        claimed.error === 'rate_limited'
+          ? 'Muitas tentativas. Aguarde um pouco e tente de novo.'
+          : 'Não foi possível entrar na sala pública. Tente de novo.',
+      )
+      return
+    }
+
+    const code = claimed.data.code
+    const url = new URL(window.location.href)
+    url.searchParams.set('sala', code)
+    window.history.replaceState({}, '', url)
+
+    try {
+      if (claimed.data.role === 'host' && claimed.data.hostToken) {
+        await host.adopt({ code, hostToken: claimed.data.hostToken })
+        startTransition(() => setMode('host'))
+        return
+      }
+      await viewer.join(code)
+      startTransition(() => setMode('viewer'))
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : ''
+      setHomeError(
+        !raw || raw === 'peer_error'
+          ? 'Não foi possível entrar na sala pública. Tente de novo.'
+          : raw,
+      )
+    }
+  }
+
   const joinRoom = async (code: string) => {
     setHomeError(null)
     syncDisplayName(lobbyName)
@@ -916,7 +974,11 @@ export default function LumeApp() {
     const sala = readSalaFromUrl()
     if (!sala) return
     autoJoined.current = true
-    void joinRoom(sala)
+    if (sala === 'LUME') {
+      void enterPublicRoom()
+    } else {
+      void joinRoom(sala)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -939,6 +1001,7 @@ export default function LumeApp() {
 
       {mode === 'home' && (
         <Home
+          onPublic={() => void enterPublicRoom()}
           onHost={startHost}
           onJoin={joinRoom}
           busy={busy}

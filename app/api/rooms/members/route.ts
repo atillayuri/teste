@@ -48,6 +48,7 @@ export async function POST(request: Request) {
     memberId,
     displayName,
     role: 'viewer',
+    stage: resolveStage(request),
   })
 
   const members = await listRoomRoster(room)
