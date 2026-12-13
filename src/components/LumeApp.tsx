@@ -11,10 +11,7 @@ import {
   readSalaFromUrl,
 } from '../lib/clientRoom'
 import { getCaptureSupport, type CaptureSupport } from '../lib/displayCapture'
-import {
-  streamHasLiveVideo,
-  videoElementHasPicture,
-} from '../lib/liveVideo'
+import { videoElementHasPicture } from '../lib/liveVideo'
 import { startRelayPlayer } from '../lib/relayPlayer'
 import ThemeToggle from './ThemeToggle'
 
@@ -221,10 +218,9 @@ function VideoSurface({
     }
 
     const refresh = () => {
-      setHasPicture(
-        videoElementHasPicture(el) ||
-          (!relayOn && streamHasLiveVideo(stream) && !!el.srcObject),
-      )
+      // Only real painted frames count — a WebRTC track can be "live" but black
+      // (ICE failed through VPN). Pretending we have a picture blocks the relay.
+      setHasPicture(videoElementHasPicture(el))
     }
     refresh()
     el.addEventListener('loadedmetadata', refresh)
@@ -251,20 +247,13 @@ function VideoSurface({
     const started = Date.now()
     const timer = window.setInterval(() => {
       const el = ref.current
-      // Keep WebRTC if the element paints OR the remote stream still has a live track.
-      if (
-        (videoElementHasPicture(el) && el?.srcObject) ||
-        streamHasLiveVideo(stream)
-      ) {
+      // Keep direct WebRTC only when frames actually paint.
+      if (videoElementHasPicture(el) && el?.srcObject && !el.src) {
         setRelayOn(false)
         return
       }
-      // Last resort only: no live WebRTC track and no painted frames.
-      if (
-        Date.now() - started > 4000 &&
-        !videoElementHasPicture(el) &&
-        !streamHasLiveVideo(stream)
-      ) {
+      // VPN/CGNAT often yields a black "live" track with no pixels — use HTTPS relay.
+      if (Date.now() - started > 2500 && !videoElementHasPicture(el)) {
         setRelayOn(true)
       }
     }, 350)
@@ -274,8 +263,8 @@ function VideoSurface({
   useEffect(() => {
     const el = ref.current
     if (!relayOn || !relayRoom || !el) return
-    // Never clear a healthy WebRTC srcObject for relay.
-    if (streamHasLiveVideo(stream) && el.srcObject) return
+    // Do not start relay over a healthy painted WebRTC surface.
+    if (videoElementHasPicture(el) && el.srcObject && !el.src) return
     return startRelayPlayer(el, relayRoom, () => true)
   }, [relayOn, relayRoom, ref, stream])
 
