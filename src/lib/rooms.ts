@@ -209,6 +209,8 @@ export async function ensurePublicRoom(
   await purgeExpired(stage)
 
   const existing = await getActiveRoom(PUBLIC_ROOM_CODE, stage)
+  // Treat a fresh claim as online immediately so a second visitor does not
+  // steal the host seat while PeerJS is still opening (no heartbeat yet).
   if (existing && isHostOnline(existing)) {
     return { role: 'viewer', code: PUBLIC_ROOM_CODE }
   }
@@ -217,18 +219,40 @@ export async function ensurePublicRoom(
   const peerId = createPeerId()
   const expiresAt = new Date(Date.now() + PUBLIC_ROOM_TTL_MS).toISOString()
 
+  // last_seen_at = now() marks the claimer online for join/presence right away.
+  // Heartbeat soon replaces peer_id with the real PeerJS id for viewers.
+  // Only steal the seat when the previous host is offline (same window as isHostOnline).
   await sql(
     `insert into rooms
        (code, host_sub, peer_id, expires_at, stage, last_seen_at, sharing, host_display_name)
-     values ($1, $2, $3, $4, $5, null, false, 'Anfitrião')
+     values ($1, $2, $3, $4, $5, now(), false, 'Anfitrião')
      on conflict (stage, code) do update
        set host_sub = excluded.host_sub,
            peer_id = excluded.peer_id,
            expires_at = excluded.expires_at,
-           last_seen_at = null,
-           sharing = false`,
-    [PUBLIC_ROOM_CODE, hostToken, peerId, expiresAt, stage],
+           last_seen_at = now(),
+           sharing = false
+     where rooms.last_seen_at is null
+        or rooms.last_seen_at < now() - make_interval(secs => $6)`,
+    [
+      PUBLIC_ROOM_CODE,
+      hostToken,
+      peerId,
+      expiresAt,
+      stage,
+      Math.floor(HOST_ONLINE_MS / 1000),
+    ],
   )
+
+  // Re-read: another tab may have won the claim race.
+  const claimed = await getActiveRoom(PUBLIC_ROOM_CODE, stage)
+  if (
+    claimed &&
+    isHostOnline(claimed) &&
+    claimed.host_sub !== hostToken
+  ) {
+    return { role: 'viewer', code: PUBLIC_ROOM_CODE }
+  }
 
   return {
     role: 'host',
