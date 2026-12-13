@@ -427,18 +427,81 @@ function useMediaMonitor(defaultMuted = true) {
   }
 }
 
+type RosterMember = {
+  id: string
+  name: string
+  role: 'host' | 'viewer'
+  transmitting: boolean
+}
+
+function RoomRoster({
+  members,
+  transmitterName,
+  sharing,
+}: {
+  members: RosterMember[]
+  transmitterName: string | null
+  sharing: boolean
+}) {
+  return (
+    <aside className="room-roster" aria-label="Pessoas na sala">
+      <header className="room-roster-head">
+        <strong>Na sala</strong>
+        <span>{members.length}</span>
+      </header>
+      <p className="room-roster-live">
+        {sharing && transmitterName
+          ? `${transmitterName} está transmitindo`
+          : 'Ninguém transmitindo agora'}
+      </p>
+      <ul className="room-roster-list">
+        {members.map((member) => (
+          <li
+            key={member.id}
+            className={member.transmitting ? 'is-live' : undefined}
+          >
+            <span className="room-roster-avatar" aria-hidden="true">
+              {(member.name.trim()[0] || '?').toUpperCase()}
+            </span>
+            <span className="room-roster-meta">
+              <strong>{member.name}</strong>
+              <em>
+                {member.transmitting
+                  ? 'Transmitindo tela'
+                  : member.role === 'host'
+                    ? 'Anfitrião'
+                    : 'Na sala'}
+              </em>
+            </span>
+            {member.transmitting && (
+              <span className="room-roster-badge">AO VIVO</span>
+            )}
+          </li>
+        ))}
+        {members.length === 0 && (
+          <li className="room-roster-empty">Aguardando alguém entrar…</li>
+        )}
+      </ul>
+    </aside>
+  )
+}
+
 function Home({
   onHost,
   onJoin,
   busy,
   error,
   me,
+  displayName,
+  onDisplayName,
 }: {
   onHost: () => void
   onJoin: (code: string) => void
   busy: boolean
   error: string | null
   me: Me | null
+  displayName: string
+  onDisplayName: (name: string) => void
 }) {
   const [code, setCode] = useState('')
 
@@ -453,14 +516,25 @@ function Home({
     <section className="hero">
       <div className="hero-copy">
         <p className="brand-hero">Lume</p>
-        <h2>Sua tela, ao vivo — só com o link.</h2>
+        <h2>Uma sala. Quem transmite, quem assiste.</h2>
         <p>
-          Crie uma sala, copie o link ou o código e envie para quem for assistir.
-          Sem login e sem instalação.
+          Crie uma sala, entre com o código e veja quem está transmitindo a tela —
+          como um canal de voz, com vídeo e áudio ao vivo.
         </p>
+        <label className="name-field">
+          Seu nome na sala
+          <input
+            value={displayName}
+            onChange={(event) => onDisplayName(event.target.value)}
+            placeholder="Como os outros vão te ver"
+            autoComplete="nickname"
+            maxLength={64}
+            aria-label="Seu nome na sala"
+          />
+        </label>
         <div className="cta-row">
           <button className="btn btn-primary" type="button" onClick={onHost} disabled={busy}>
-            {busy ? 'Abrindo sala…' : 'Compartilhar minha tela'}
+            {busy ? 'Abrindo sala…' : 'Criar sala'}
           </button>
         </div>
         {me && !me.anonymous && (
@@ -469,9 +543,9 @@ function Home({
       </div>
 
       <aside className="hero-panel" aria-label="Entrar em uma sala">
-        <h3>Entrar com código</h3>
+        <h3>Entrar na sala</h3>
         <p className="hint">
-          Cole o código da sala que você recebeu e assista a transmissão.
+          Digite o código e entre. Você vê quem está na sala e quem transmite.
         </p>
         <form className="join-form" onSubmit={submit}>
           <label>
@@ -492,7 +566,7 @@ function Home({
             type="submit"
             disabled={busy || code.length < 4}
           >
-            Assistir transmissão
+            Entrar na sala
           </button>
         </form>
         {error && <div className="error-banner">{error}</div>}
@@ -506,6 +580,8 @@ function HostRoom({
   status,
   viewerCount,
   localStream,
+  members,
+  transmitterName,
   error,
   onShare,
   onCamera,
@@ -516,6 +592,8 @@ function HostRoom({
   status: string
   viewerCount: number
   localStream: MediaStream | null
+  members: RosterMember[]
+  transmitterName: string | null
   error: string | null
   onShare: () => void
   onCamera: () => void
@@ -545,7 +623,7 @@ function HostRoom({
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
-      window.prompt('Copie o link da sala:', link)
+      window.prompt('Copie o código/link da sala:', link)
     }
   }
 
@@ -554,100 +632,112 @@ function HostRoom({
     : 'No computador: compartilhe a aba do app (não a tela inteira) e marque “Compartilhar áudio da aba” — assim não vai o som do PC todo.'
 
   return (
-    <section className="stage">
-      <header className="stage-header">
-        <div className="stage-title">
-          <strong>Você está transmitindo</strong>
-          <span>
-            {viewerCount === 0
-              ? 'Ninguém assistindo ainda'
-              : viewerCount === 1
-                ? '1 pessoa assistindo'
-                : `${viewerCount} pessoas assistindo`}
+    <section className="room-layout">
+      <div className="stage">
+        <header className="stage-header">
+          <div className="stage-title">
+            <strong>Sala {roomCode}</strong>
+            <span>
+              {sharing
+                ? viewerCount === 0
+                  ? 'Você está transmitindo — ainda sem espectadores'
+                  : viewerCount === 1
+                    ? 'Você está transmitindo — 1 pessoa na sala'
+                    : `Você está transmitindo — ${viewerCount} pessoas na sala`
+                : 'Sala aberta — transmita quando quiser'}
+            </span>
+          </div>
+          <div className="room-chip" title="Código da sala">
+            {roomCode}
+            <button type="button" onClick={copyInvite}>
+              {copied ? 'Copiado' : 'Convidar'}
+            </button>
+          </div>
+        </header>
+
+        <VideoSurface
+          stream={localStream}
+          volume={media.volume}
+          muted={media.muted}
+          videoRef={media.videoRef}
+          frameRef={media.frameRef}
+          isFullscreen={media.isFullscreen}
+          onToggleFullscreen={media.toggleFullscreen}
+          emptyTitle={
+            support.preferCamera
+              ? 'Pronto para usar a câmera'
+              : 'Ninguém transmitindo ainda'
+          }
+          emptyHint={emptyHint}
+        />
+
+        <MediaControls
+          volume={media.volume}
+          muted={media.muted}
+          disabled={!sharing}
+          hasStreamAudio={sharing ? hasLocalAudio : undefined}
+          audioHint={
+            sharing && !hasLocalAudio
+              ? 'Sem áudio. Pare e compartilhe de novo a aba do app com “Compartilhar áudio da aba” marcado.'
+              : 'Só o áudio da aba/app entra na live (não o som do PC inteiro).'
+          }
+          onVolumeChange={media.onVolumeChange}
+          onToggleMute={media.onToggleMute}
+        />
+
+        <div className="stage-actions">
+          <span className="status-pill">
+            <span className={`status-dot ${sharing ? 'live' : ''}`} />
+            {sharing ? 'Ao vivo' : 'Na sala'}
           </span>
-        </div>
-        <div className="room-chip" title="Código da sala">
-          {roomCode}
-          <button type="button" onClick={copyInvite}>
-            {copied ? 'Copiado' : 'Copiar link'}
-          </button>
-        </div>
-      </header>
-
-      <VideoSurface
-        stream={localStream}
-        volume={media.volume}
-        muted={media.muted}
-        videoRef={media.videoRef}
-        frameRef={media.frameRef}
-        isFullscreen={media.isFullscreen}
-        onToggleFullscreen={media.toggleFullscreen}
-        emptyTitle={
-          support.preferCamera ? 'Pronto para usar a câmera' : 'Tela ainda não compartilhada'
-        }
-        emptyHint={emptyHint}
-      />
-
-      <MediaControls
-        volume={media.volume}
-        muted={media.muted}
-        disabled={!sharing}
-        hasStreamAudio={sharing ? hasLocalAudio : undefined}
-        audioHint={
-          sharing && !hasLocalAudio
-            ? 'Sem áudio. Pare e compartilhe de novo a aba do app com “Compartilhar áudio da aba” marcado.'
-            : 'Só o áudio da aba/app entra na live (não o som do PC inteiro).'
-        }
-        onVolumeChange={media.onVolumeChange}
-        onToggleMute={media.onToggleMute}
-      />
-
-      <div className="stage-actions">
-        <span className="status-pill">
-          <span className={`status-dot ${sharing ? 'live' : ''}`} />
-          {sharing ? 'Ao vivo' : 'Sala pronta'}
-        </span>
-        {!sharing ? (
-          support.preferCamera || !support.canShareScreen ? (
-            <>
-              <button className="btn btn-primary" type="button" onClick={onCamera}>
-                Usar câmera
-              </button>
-              {support.canShareScreen && (
-                <button className="btn btn-secondary" type="button" onClick={onShare}>
-                  Compartilhar tela
+          {!sharing ? (
+            support.preferCamera || !support.canShareScreen ? (
+              <>
+                <button className="btn btn-primary" type="button" onClick={onCamera}>
+                  Usar câmera
                 </button>
-              )}
-            </>
+                {support.canShareScreen && (
+                  <button className="btn btn-secondary" type="button" onClick={onShare}>
+                    Compartilhar tela
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button className="btn btn-primary" type="button" onClick={onShare}>
+                  Transmitir tela
+                </button>
+                <button className="btn btn-secondary" type="button" onClick={onCamera}>
+                  Usar câmera
+                </button>
+              </>
+            )
           ) : (
-            <>
-              <button className="btn btn-primary" type="button" onClick={onShare}>
-                Iniciar compartilhamento
-              </button>
-              <button className="btn btn-secondary" type="button" onClick={onCamera}>
-                Usar câmera
-              </button>
-            </>
-          )
-        ) : (
-          <button className="btn btn-secondary" type="button" onClick={onStopShare}>
-            Parar transmissão
+            <button className="btn btn-secondary" type="button" onClick={onStopShare}>
+              Parar transmissão
+            </button>
+          )}
+          <button className="btn btn-danger" type="button" onClick={onEnd}>
+            Encerrar sala
           </button>
-        )}
-        <button className="btn btn-danger" type="button" onClick={onEnd}>
-          Encerrar sala
-        </button>
-      </div>
-      {support.tip && !sharing && !error && (
-        <div className="info-banner">{support.tip}</div>
-      )}
-      {!support.preferCamera && support.canShareScreen && !sharing && !error && (
-        <div className="info-banner">
-          Para o som da live chegar nos espectadores, no Chrome marque a opção
-          “Compartilhar áudio da aba” (evita o som do PC inteiro).
         </div>
-      )}
-      {error && <div className="error-banner">{error}</div>}
+        {support.tip && !sharing && !error && (
+          <div className="info-banner">{support.tip}</div>
+        )}
+        {!support.preferCamera && support.canShareScreen && !sharing && !error && (
+          <div className="info-banner">
+            Para o som da live chegar na sala, no Chrome marque a opção
+            “Compartilhar áudio da aba” (evita o som do PC inteiro).
+          </div>
+        )}
+        {error && <div className="error-banner">{error}</div>}
+      </div>
+
+      <RoomRoster
+        members={members}
+        transmitterName={transmitterName}
+        sharing={sharing}
+      />
     </section>
   )
 }
@@ -656,12 +746,18 @@ function ViewerRoom({
   roomCode,
   status,
   remoteStream,
+  members,
+  transmitterName,
+  sharing,
   error,
   onLeave,
 }: {
   roomCode: string
   status: string
   remoteStream: MediaStream | null
+  members: RosterMember[]
+  transmitterName: string | null
+  sharing: boolean
   error: string | null
   onLeave: () => void
 }) {
@@ -673,47 +769,69 @@ function ViewerRoom({
     remoteStream.getAudioTracks().some((track) => track.readyState === 'live')
 
   return (
-    <section className="stage">
-      <header className="stage-header">
-        <div className="stage-title">
-          <strong>Assistindo a sala {roomCode}</strong>
-          <span>{watching ? 'Recebendo a tela' : 'Aguardando o compartilhamento…'}</span>
+    <section className="room-layout">
+      <div className="stage">
+        <header className="stage-header">
+          <div className="stage-title">
+            <strong>Sala {roomCode}</strong>
+            <span>
+              {watching
+                ? transmitterName
+                  ? `Assistindo ${transmitterName}`
+                  : 'Recebendo a tela'
+                : sharing
+                  ? 'Conectando à transmissão…'
+                  : 'Na sala — aguardando alguém transmitir'}
+            </span>
+          </div>
+          <button className="btn btn-ghost" type="button" onClick={onLeave}>
+            Sair
+          </button>
+        </header>
+
+        <VideoSurface
+          stream={remoteStream}
+          volume={media.volume}
+          muted={media.muted}
+          videoRef={media.videoRef}
+          frameRef={media.frameRef}
+          isFullscreen={media.isFullscreen}
+          onToggleFullscreen={media.toggleFullscreen}
+          relayRoom={roomCode}
+          emptyTitle={
+            sharing ? 'Conectando à tela…' : 'Ninguém transmitindo'
+          }
+          emptyHint={
+            sharing
+              ? 'A transmissão já começou — estabilizando a imagem.'
+              : 'Quando alguém iniciar a transmissão, a tela aparece aqui.'
+          }
+        />
+
+        <MediaControls
+          volume={media.volume}
+          muted={media.muted}
+          disabled={!watching && !remoteStream}
+          hasStreamAudio={watching ? hasRemoteAudio : undefined}
+          audioHint="Sem áudio nesta live (quem transmite precisa compartilhar a aba com áudio da aba)."
+          onVolumeChange={media.onVolumeChange}
+          onToggleMute={media.onToggleMute}
+        />
+
+        <div className="stage-actions">
+          <span className="status-pill">
+            <span className={`status-dot ${watching ? 'live' : ''}`} />
+            {watching ? 'Assistindo' : 'Na sala'}
+          </span>
         </div>
-        <button className="btn btn-ghost" type="button" onClick={onLeave}>
-          Sair
-        </button>
-      </header>
-
-      <VideoSurface
-        stream={remoteStream}
-        volume={media.volume}
-        muted={media.muted}
-        videoRef={media.videoRef}
-        frameRef={media.frameRef}
-        isFullscreen={media.isFullscreen}
-        onToggleFullscreen={media.toggleFullscreen}
-        relayRoom={roomCode}
-        emptyTitle="Aguardando a tela"
-        emptyHint="Quando o anfitrião começar a compartilhar, a imagem aparece aqui."
-      />
-
-      <MediaControls
-        volume={media.volume}
-        muted={media.muted}
-        disabled={!watching && !remoteStream}
-        hasStreamAudio={watching ? hasRemoteAudio : undefined}
-        audioHint="Sem áudio nesta live (o anfitrião precisa compartilhar a aba com áudio da aba)."
-        onVolumeChange={media.onVolumeChange}
-        onToggleMute={media.onToggleMute}
-      />
-
-      <div className="stage-actions">
-        <span className="status-pill">
-          <span className={`status-dot ${watching ? 'live' : ''}`} />
-          {watching ? 'Conectado' : 'Na sala'}
-        </span>
+        {error && <div className="error-banner">{error}</div>}
       </div>
-      {error && <div className="error-banner">{error}</div>}
+
+      <RoomRoster
+        members={members}
+        transmitterName={transmitterName}
+        sharing={sharing || watching}
+      />
     </section>
   )
 }
@@ -727,12 +845,26 @@ export default function LumeApp() {
 
   const host = useHostSession()
   const viewer = useViewerSession()
+  const [lobbyName, setLobbyName] = useState(() => {
+    if (typeof window === 'undefined') return 'Visitante'
+    try {
+      return window.localStorage.getItem('lume-display-name')?.trim() || 'Visitante'
+    } catch {
+      return 'Visitante'
+    }
+  })
 
   useEffect(() => {
     void apiJson<Me>('/api/me').then((result) => {
       if (result.ok) setMe(result.data)
     })
   }, [])
+
+  const syncDisplayName = (name: string) => {
+    setLobbyName(name)
+    host.setDisplayName(name)
+    viewer.setDisplayName(name)
+  }
 
   const goHome = () => {
     host.endSession()
@@ -746,6 +878,7 @@ export default function LumeApp() {
 
   const startHost = async () => {
     setHomeError(null)
+    syncDisplayName(lobbyName)
     try {
       await host.start()
       startTransition(() => setMode('host'))
@@ -761,6 +894,7 @@ export default function LumeApp() {
 
   const joinRoom = async (code: string) => {
     setHomeError(null)
+    syncDisplayName(lobbyName)
     try {
       await viewer.join(code)
       const url = new URL(window.location.href)
@@ -798,7 +932,7 @@ export default function LumeApp() {
         <div className="topbar-actions">
           <ThemeToggle />
           <div className="topbar-meta">
-            {mode === 'home' ? 'Compartilhamento por link' : 'Sessão ativa'}
+            {mode === 'home' ? 'Salas ao vivo' : 'Dentro da sala'}
           </div>
         </div>
       </header>
@@ -810,6 +944,8 @@ export default function LumeApp() {
           busy={busy}
           error={homeError}
           me={me}
+          displayName={lobbyName}
+          onDisplayName={syncDisplayName}
         />
       )}
 
@@ -819,6 +955,8 @@ export default function LumeApp() {
           status={host.status}
           viewerCount={host.viewerCount}
           localStream={host.localStream}
+          members={host.members}
+          transmitterName={host.transmitterName}
           error={host.error}
           onShare={() => void host.startSharing()}
           onCamera={() => void host.startCamera()}
@@ -832,6 +970,9 @@ export default function LumeApp() {
           roomCode={viewer.roomCode}
           status={viewer.status}
           remoteStream={viewer.remoteStream}
+          members={viewer.members}
+          transmitterName={viewer.transmitterName}
+          sharing={viewer.sharing}
           error={viewer.error}
           onLeave={goHome}
         />

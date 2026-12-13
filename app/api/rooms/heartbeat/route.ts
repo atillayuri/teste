@@ -15,13 +15,15 @@ export async function POST(request: Request) {
     )
   }
 
-  let body: { code?: string; hostToken?: string; peerId?: string }
+  let body: {
+    code?: string
+    hostToken?: string
+    peerId?: string
+    sharing?: boolean
+    displayName?: string
+  }
   try {
-    body = (await request.json()) as {
-      code?: string
-      hostToken?: string
-      peerId?: string
-    }
+    body = (await request.json()) as typeof body
   } catch {
     return json({ error: 'invalid_body' }, 400)
   }
@@ -38,6 +40,8 @@ export async function POST(request: Request) {
     hostToken,
     peerId,
     stage: resolveStage(request),
+    sharing: body.sharing === true,
+    displayName: body.displayName,
   })
   if (!updated) return json({ error: 'not_found' }, 404)
   return json({ ok: true, peerId: updated.peerId, expiresAt: updated.expiresAt })

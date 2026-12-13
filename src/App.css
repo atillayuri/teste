@@ -220,13 +220,160 @@
   box-shadow: 0 0 0 4px var(--focus-ring);
 }
 
-.stage {
+.room-layout {
   flex: 1;
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 280px);
   gap: 1rem;
   padding: 0 clamp(1rem, 3vw, 2rem) 1.5rem;
   min-height: 0;
+  align-items: stretch;
+}
+
+.room-layout .stage {
+  padding: 0;
+  min-height: 0;
+}
+
+.stage {
+  flex: 1;
+  display: grid;
+  grid-template-rows: auto 1fr auto auto;
+  gap: 1rem;
+  padding: 0 clamp(1rem, 3vw, 2rem) 1.5rem;
+  min-height: 0;
+}
+
+.name-field {
+  display: grid;
+  gap: 0.4rem;
+  margin: 1.1rem 0 0.35rem;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+  font-weight: 600;
+  max-width: 22rem;
+}
+
+.name-field input {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--surface-strong);
+  color: var(--ink);
+  border-radius: 12px;
+  padding: 0.75rem 0.9rem;
+  font: inherit;
+}
+
+.name-field input:focus {
+  outline: none;
+  box-shadow: 0 0 0 4px var(--focus-ring);
+  border-color: var(--brand);
+}
+
+.room-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+  border-radius: calc(var(--radius) + 2px);
+  border: 1px solid var(--line);
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--surface-strong) 92%, transparent), var(--surface-strong));
+  box-shadow: var(--shadow);
+  min-height: 0;
+  animation: rise 0.55s ease both;
+}
+
+.room-roster-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.room-roster-head strong {
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+}
+
+.room-roster-head span {
+  color: var(--ink-soft);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.room-roster-live {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.room-roster-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.55rem;
+  overflow: auto;
+  max-height: min(58dvh, 520px);
+}
+
+.room-roster-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 0.65rem;
+  align-items: center;
+  padding: 0.55rem 0.45rem;
+  border-radius: 12px;
+}
+
+.room-roster-list li.is-live {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.room-roster-avatar {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 0.85rem;
+  color: var(--brand-contrast);
+  background: var(--brand);
+}
+
+.room-roster-meta {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.room-roster-meta strong {
+  font-size: 0.92rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-roster-meta em {
+  font-style: normal;
+  color: var(--ink-soft);
+  font-size: 0.78rem;
+}
+
+.room-roster-badge {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--ok);
+}
+
+.room-roster-empty {
+  color: var(--ink-soft);
+  font-size: 0.88rem;
+  padding: 0.35rem 0.2rem !important;
 }
 
 .stage-header {
@@ -560,6 +707,19 @@ html.lume-fs-lock body {
 
   .hero-copy h2 {
     max-width: none;
+  }
+
+  .room-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .room-roster {
+    order: -1;
+  }
+
+  .room-roster-list {
+    max-height: none;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   }
 
   .video-frame,
