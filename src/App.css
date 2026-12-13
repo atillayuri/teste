@@ -277,8 +277,7 @@
   padding: 1rem;
   border-radius: calc(var(--radius) + 2px);
   border: 1px solid var(--line);
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--surface-strong) 92%, transparent), var(--surface-strong));
+  background: var(--surface-strong);
   box-shadow: var(--shadow);
   min-height: 0;
   animation: rise 0.55s ease both;
@@ -329,7 +328,7 @@
 }
 
 .room-roster-list li.is-live {
-  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  background: var(--info-soft);
 }
 
 .room-roster-avatar {

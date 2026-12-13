@@ -1,2 +1,2 @@
 [start]
-cmd = "NODE_ENV=production node server.mjs"
+cmd = "node scripts/migrate.mjs && NODE_ENV=production node server.mjs"
