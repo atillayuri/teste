@@ -6,14 +6,15 @@ import next from 'next'
 import { ExpressPeerServer } from 'peer'
 
 const dev = process.env.NODE_ENV !== 'production'
-const hostname = process.env.HOST || (dev ? '127.0.0.1' : '0.0.0.0')
+const listenHost = process.env.HOST || (dev ? '127.0.0.1' : '0.0.0.0')
 const port = Number(process.env.PORT || 3000)
 
 // Shared by PeerServer disconnect → Next API (not a user-facing secret).
 process.env.LUME_PEER_INTERNAL =
   process.env.LUME_PEER_INTERNAL?.trim() || randomBytes(24).toString('hex')
 
-const app = next({ dev, hostname, port })
+// Next should not bind hostname 0.0.0.0; we listen separately below.
+const app = next({ dev, hostname: 'localhost', port })
 const handle = app.getRequestHandler()
 
 await app.prepare()
@@ -21,8 +22,9 @@ await app.prepare()
 const expressApp = express()
 const server = createServer(expressApp)
 
+// Mount at /peerjs with internal path "/" so GET /peerjs and WS /peerjs/peerjs work.
 const peerServer = ExpressPeerServer(server, {
-  path: '/peerjs',
+  path: '/',
   allow_discovery: false,
   proxied: true,
   alive_timeout: 120_000,
@@ -33,8 +35,6 @@ const peerServer = ExpressPeerServer(server, {
 peerServer.on('disconnect', (client) => {
   const peerId = client?.getId?.()
   if (!peerId) return
-  // Host IDs are only published after Peer open + heartbeat. Clearing presence
-  // on disconnect stops joiners from getting a stale/squattable peer id.
   void fetch(`http://127.0.0.1:${port}/api/rooms/signal-down`, {
     method: 'POST',
     headers: {
@@ -45,14 +45,14 @@ peerServer.on('disconnect', (client) => {
   }).catch(() => undefined)
 })
 
-expressApp.use(peerServer)
+expressApp.use('/peerjs', peerServer)
 
 expressApp.all(/.*/, (req, res) => {
   const parsedUrl = parse(req.url ?? '/', true)
   return handle(req, res, parsedUrl)
 })
 
-server.listen(port, hostname, () => {
-  console.log(`> Lume ready on http://${hostname}:${port}`)
+server.listen(port, listenHost, () => {
+  console.log(`> Lume ready on http://${listenHost}:${port}`)
   console.log(`> PeerJS signaling at /peerjs`)
 })
