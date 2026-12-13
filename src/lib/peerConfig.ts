@@ -24,8 +24,13 @@ async function loadIceServers(): Promise<RTCIceServer[]> {
   return fallbackIce
 }
 
+/** Public PeerJS cloud — never hits same-origin /peerjs (avoids publish 404 noise). */
 function cloudOptions(iceServers: RTCIceServer[]): PeerJSOption {
   return {
+    host: '0.peerjs.com',
+    port: 443,
+    path: '/',
+    secure: true,
     debug,
     config: {
       iceServers,
@@ -34,8 +39,13 @@ function cloudOptions(iceServers: RTCIceServer[]): PeerJSOption {
   }
 }
 
+function isLocalDevHost(): boolean {
+  if (typeof window === 'undefined') return false
+  const host = window.location.hostname
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+}
+
 function localOptions(iceServers: RTCIceServer[]): PeerJSOption {
-  if (typeof window === 'undefined') return cloudOptions(iceServers)
   const port = window.location.port
     ? Number(window.location.port)
     : window.location.protocol === 'https:'
@@ -54,18 +64,14 @@ function localOptions(iceServers: RTCIceServer[]): PeerJSOption {
   }
 }
 
-type PeerProbe = {
-  name?: string
-  lumeBroker?: string
-}
-
 let cached: PeerJSOption | null = null
 let resolving: Promise<PeerJSOption> | null = null
 
 /**
- * Prefer same-origin Express PeerServer when it is really mounted (server.mjs).
- * On Next-only publish, GET /peerjs returns lumeBroker:"cloud" → public PeerJS.
- * Never ask for TURN; CGNAT viewers use the HTTPS relay.
+ * Published hosting has no Express PeerServer (next start) — always use
+ * 0.peerjs.com and never probe GET /peerjs (that showed as Network 404).
+ * Local `npm run dev` (server.mjs) still uses same-origin /peerjs.
+ * No TURN; CGNAT viewers fall back to the HTTPS relay.
  */
 export async function resolvePeerOptions(): Promise<PeerJSOption> {
   if (cached) return cached
@@ -78,23 +84,9 @@ export async function resolvePeerOptions(): Promise<PeerJSOption> {
       return cached
     }
 
-    try {
-      const response = await fetch('/peerjs', { cache: 'no-store' })
-      if (response.ok) {
-        const payload = (await response.json()) as PeerProbe
-        const isPeer =
-          typeof payload.name === 'string' && payload.name.includes('PeerJS')
-        if (isPeer && payload.lumeBroker === 'cloud') {
-          cached = cloudOptions(iceServers)
-          return cached
-        }
-        if (isPeer) {
-          cached = localOptions(iceServers)
-          return cached
-        }
-      }
-    } catch {
-      // Use cloud broker.
+    if (isLocalDevHost()) {
+      cached = localOptions(iceServers)
+      return cached
     }
 
     cached = cloudOptions(iceServers)
