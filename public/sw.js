@@ -1,5 +1,5 @@
 /* Lume service worker — app shell cache for installability / offline home. */
-const CACHE = 'lume-shell-v23-relayvpn'
+const CACHE = 'lume-shell-v24-mobilehost'
 
 const PRECACHE = ['/', '/manifest.webmanifest', '/favicon.svg', '/icons/icon-192.png', '/icons/icon-512.png']
 
@@ -34,19 +34,21 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/')) return
   if (url.pathname.startsWith('/peerjs')) return
 
-  // Next bundles: network first so viewers never keep a stale page-*.js
-  // that still probed /peerjs and logged 404.
+  // Next bundles: cache-first with background refresh (mobile-friendly).
   if (url.pathname.startsWith('/_next/static/')) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone()
-            void caches.open(CACHE).then((cache) => cache.put(request, copy))
-          }
-          return response
-        })
-        .catch(() => caches.match(request)),
+      caches.match(request).then((cached) => {
+        const network = fetch(request)
+          .then((response) => {
+            if (response.ok) {
+              const copy = response.clone()
+              void caches.open(CACHE).then((cache) => cache.put(request, copy))
+            }
+            return response
+          })
+          .catch(() => cached)
+        return cached || network
+      }),
     )
     return
   }
